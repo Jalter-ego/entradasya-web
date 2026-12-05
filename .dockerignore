@@ -1,0 +1,10 @@
+# Lista blanca: solo lo necesario para compilar la SPA y configurar Nginx.
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!tsconfig.json
+!vite.config.ts
+!index.html
+!nginx.conf
+!src/
