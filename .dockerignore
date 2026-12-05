@@ -1,12 +1,10 @@
-node_modules
-dist
-.git
-.github
-.env
-.env.*
-keys
-*.pem
-data
-.local
-coverage
-reports
+# Lista blanca: solo lo necesario para compilar la SPA y configurar Nginx.
+*
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!tsconfig.json
+!vite.config.ts
+!index.html
+!nginx.conf
+!src/
