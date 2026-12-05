@@ -1,15 +1,23 @@
 name: Web CI
 
+# Etapas (misma estructura que el pipeline de clase), cada una espera a la anterior:
+#   1. CI                    pruebas, compilación y artifact
+#   2. Seguridad: código     Semgrep (SAST)
+#   3. Seguridad: Dockerfile Terrascan (Tenable)
+#   4. Build imagen          docker build y se guarda la imagen como artifact
+#   5. Seguridad: imagen     Grype
+# Si una etapa falla (por ejemplo un escaneo encuentra un problema), las siguientes no corren.
+
 on:
   push:
-    branches: [develop]
+    branches: [develop, ci/seguridad]
 
 permissions:
   contents: read
 
 jobs:
   test-and-build:
-    name: Pruebas, compilación y artifacts
+    name: "1. CI: Pruebas, compilación y artifacts"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -61,3 +69,112 @@ jobs:
           path: reports/junit.xml
           if-no-files-found: warn
           retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 2. Seguridad del código: Semgrep (análisis estático / SAST)
+  # ---------------------------------------------------------------------------
+  code-scan:
+    name: "2. Seguridad: código (Semgrep)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: test-and-build
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Busca patrones inseguros en TypeScript/Node (inyección, eval, TLS sin verificar...).
+      # --error hace que cualquier hallazgo termine con código de salida 1.
+      - name: Semgrep
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src semgrep/semgrep:1.188.0 \
+            semgrep scan --metrics=off --error \
+              --config p/typescript --config p/nodejs --config p/javascript \
+              --exclude tests
+
+  # ---------------------------------------------------------------------------
+  # 3. Seguridad del Dockerfile: Terrascan (escáner open source de Tenable)
+  # ---------------------------------------------------------------------------
+  dockerfile-scan:
+    name: "3. Seguridad: Dockerfile (Terrascan - Tenable)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: code-scan
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Exit 3 = violaciones encontradas. Reglas omitidas (si hay), con justificación:
+      #   AC_DOCKER_0041  falso positivo: marca "FROM base AS ..." (referencia a una etapa
+      #                   interna del multi-stage, no una imagen) como si usara :latest.
+      #   AC_DOCKER_00024 el --chown es necesario: la imagen distroless corre como nonroot
+      #                   y debe poder escribir en su carpeta de datos (no tiene shell para
+      #                   hacer chown después).
+      - name: Terrascan
+        run: |
+          docker run --rm -v "$PWD:/iac" -w /iac tenable/terrascan:1.19.9 \
+            scan -i docker -f Dockerfile --verbose
+
+  # ---------------------------------------------------------------------------
+  # 4. Build de la imagen Docker
+  # ---------------------------------------------------------------------------
+  docker-build:
+    name: "4. Build imagen Docker"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: dockerfile-scan
+    env:
+      IMAGE: entradasya-web:${{ github.sha }}
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Construir imagen
+        run: docker build -t "$IMAGE" .
+
+      # Cada job corre en una máquina distinta: la imagen se guarda como artifact
+      # para que la etapa de escaneo la pueda cargar.
+      - name: Guardar imagen
+        run: docker save "$IMAGE" | gzip > image.tar.gz
+
+      - name: Subir imagen como artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-image-${{ github.sha }}-${{ github.run_attempt }}
+          path: image.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 5. Seguridad de la imagen: Grype (CVEs del sistema operativo y de las dependencias)
+  # ---------------------------------------------------------------------------
+  image-scan:
+    name: "5. Seguridad: imagen (Grype)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: docker-build
+    env:
+      IMAGE: entradasya-web:${{ github.sha }}
+    steps:
+      - name: Descargar imagen
+        uses: actions/download-artifact@v7
+        with:
+          name: web-image-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Cargar imagen
+        run: gunzip -c image.tar.gz | docker load
+
+      # Falla con vulnerabilidades HIGH o CRITICAL que ya tienen versión corregida.
+      - name: Grype
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: ${{ env.IMAGE }}
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table
