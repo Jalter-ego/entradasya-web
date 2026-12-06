@@ -87,12 +87,28 @@ jobs:
           persist-credentials: false
 
 
+      # Reporte completo en JSON (auditoría); no corta el pipeline, eso lo hace el paso siguiente.
+      - name: Bearer (reporte JSON)
+        run: |
+          docker run --rm -v "$PWD:/tmp/scan" bearer/bearer:v2.1.3 \
+            scan /tmp/scan --skip-path "tests,dist,node_modules" \
+            --format json --output /tmp/scan/bearer-report.json --exit-code 0
+
       # Análisis estático (SAST) del código: inyecciones, criptografía débil, secretos,
       # fuga de datos sensibles en logs... Muestra todos los hallazgos y falla con HIGH o CRITICAL.
       - name: Bearer
         run: |
           docker run --rm -v "$PWD:/tmp/scan" bearer/bearer:v2.1.3 \
             scan /tmp/scan --skip-path "tests,dist,node_modules" --exit-code 1 --fail-on-severity critical,high
+
+      - name: Subir reporte Bearer
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: bearer-report-${{ github.sha }}-${{ github.run_attempt }}
+          path: bearer-report.json
+          if-no-files-found: warn
+          retention-days: 30
 
   # ---------------------------------------------------------------------------
   # 3. Seguridad del Dockerfile: Terrascan (escáner open source de Tenable)
@@ -108,6 +124,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # Mismo escaneo con salida JSON guardada como reporte; no corta el pipeline.
+      - name: Terrascan (reporte JSON)
+        run: |
+          docker run --rm -v "$PWD:/iac" -w /iac tenable/terrascan:1.19.9 \
+            scan -i docker -f Dockerfile --verbose \
+              -o json > terrascan-report.json || true
+
       # Exit 3 = violaciones encontradas. Reglas omitidas (si hay), con justificación:
       #   AC_DOCKER_0041  falso positivo: marca "FROM base AS ..." (referencia a una etapa
       #                   interna del multi-stage, no una imagen) como si usara :latest.
@@ -118,6 +141,15 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/iac" -w /iac tenable/terrascan:1.19.9 \
             scan -i docker -f Dockerfile --verbose
+
+      - name: Subir reporte Terrascan
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: terrascan-report-${{ github.sha }}-${{ github.run_attempt }}
+          path: terrascan-report.json
+          if-no-files-found: warn
+          retention-days: 30
 
   # ---------------------------------------------------------------------------
   # 4. Build de la imagen Docker
