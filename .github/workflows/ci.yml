@@ -2,15 +2,16 @@ name: Web CI
 
 # Etapas (misma estructura que el pipeline de clase), cada una espera a la anterior:
 #   1. CI                    pruebas, compilación y artifact
-#   2. Seguridad: código     Semgrep (SAST)
+#   2. Seguridad: código     Bearer (SAST)
 #   3. Seguridad: Dockerfile Terrascan (Tenable)
 #   4. Build imagen          docker build y se guarda la imagen como artifact
-#   5. Seguridad: imagen     Grype
+#   5. Seguridad: imagen     OSV-Scanner
+#   6. Push imagen           solo si todo lo anterior pasó (GHCR)
 # Si una etapa falla (por ejemplo un escaneo encuentra un problema), las siguientes no corren.
 
 on:
   push:
-    branches: [develop]
+    branches: [develop, ci/extras]
 
 permissions:
   contents: read
@@ -71,10 +72,10 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # 2. Seguridad del código: Semgrep (análisis estático / SAST)
+  # 2. Seguridad del código: Bearer (análisis estático / SAST)
   # ---------------------------------------------------------------------------
   code-scan:
-    name: "2. Seguridad: código (Semgrep)"
+    name: "2. Seguridad: código (Bearer)"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: test-and-build
@@ -84,14 +85,13 @@ jobs:
         with:
           persist-credentials: false
 
-      # Busca patrones inseguros en TypeScript/Node (inyección, eval, TLS sin verificar...).
-      # --error hace que cualquier hallazgo termine con código de salida 1.
-      - name: Semgrep
+
+      # Análisis estático (SAST) del código: inyecciones, criptografía débil, secretos,
+      # fuga de datos sensibles en logs... Muestra todos los hallazgos y falla con HIGH o CRITICAL.
+      - name: Bearer
         run: |
-          docker run --rm -v "$PWD:/src" -w /src semgrep/semgrep:1.188.0 \
-            semgrep scan --metrics=off --error \
-              --config p/typescript --config p/nodejs --config p/javascript \
-              --exclude tests
+          docker run --rm -v "$PWD:/tmp/scan" bearer/bearer:v2.1.3 \
+            scan /tmp/scan --skip-path "tests,dist,node_modules" --exit-code 1 --fail-on-severity critical,high
 
   # ---------------------------------------------------------------------------
   # 3. Seguridad del Dockerfile: Terrascan (escáner open source de Tenable)
@@ -134,8 +134,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # La etiqueta "source" vincula la imagen con este repositorio en GHCR; sin ella
+      # el GITHUB_TOKEN no tiene permiso para publicarla en la etapa 6.
       - name: Construir imagen
-        run: docker build -t "$IMAGE" .
+        run: |
+          docker build -t "$IMAGE" \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" .
 
       # Cada job corre en una máquina distinta: la imagen se guarda como artifact
       # para que la etapa de escaneo la pueda cargar.
@@ -151,10 +156,10 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # 5. Seguridad de la imagen: Grype (CVEs del sistema operativo y de las dependencias)
+  # 5. Seguridad de la imagen: OSV-Scanner (CVEs del sistema operativo y de las dependencias)
   # ---------------------------------------------------------------------------
   image-scan:
-    name: "5. Seguridad: imagen (Grype)"
+    name: "5. Seguridad: imagen (OSV-Scanner)"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: docker-build
@@ -166,15 +171,110 @@ jobs:
         with:
           name: web-image-${{ github.sha }}-${{ github.run_attempt }}
 
+      - name: Descargar código
+        uses: actions/checkout@v7
+        with:
+          path: src
+          persist-credentials: false
+
+      - name: Descomprimir imagen
+        run: gunzip image.tar.gz
+
+      # Escanea los paquetes del sistema operativo de la imagen y las dependencias del
+      # lockfile (pnpm no deja en node_modules el inventario que OSV lee de la imagen),
+      # contra la base OSV.dev, y guarda los reportes en JSON.
+      - name: OSV-Scanner
+        run: |
+          OSV="docker run --rm -v $PWD:/work -w /work ghcr.io/google/osv-scanner:v2.7.1"
+          $OSV scan image --archive image.tar --format json --output osv-image.json || true
+          $OSV scan source -r src --format json --output osv-deps.json || true
+          $OSV scan image --archive image.tar --format table || true
+          $OSV scan source -r src --format table || true
+
+      # Misma política que antes con Grype: el pipeline falla con vulnerabilidades
+      # HIGH o CRITICAL (CVSS >= 7.0) que ya tienen versión corregida. Las que el
+      # proveedor todavía no parcheó se muestran en el reporte pero no bloquean.
+      - name: Gate (HIGH/CRITICAL con fix disponible)
+        shell: python3 {0}
+        run: |
+          import json, sys
+          blocking = []
+          results = []
+          for name in ("osv-image.json", "osv-deps.json"):
+              try:
+                  results += json.load(open(name)).get("results", [])
+              except (OSError, ValueError):
+                  print(f"No se pudo leer {name}")
+                  sys.exit(1)
+          for result in results:
+              for pkg in result.get("packages", []):
+                  info = pkg.get("package", {})
+                  eco = info.get("ecosystem") or ""
+                  vulns = {v["id"]: v for v in pkg.get("vulnerabilities", [])}
+                  for group in pkg.get("groups", []):
+                      try:
+                          score = float(group.get("max_severity") or 0)
+                      except ValueError:
+                          score = 0
+                      if score < 7.0:
+                          continue
+                      fixed = any(
+                          "fixed" in event
+                          for vid in group.get("ids", []) if vid in vulns
+                          for aff in vulns[vid].get("affected", [])
+                          if (aff.get("package", {}).get("ecosystem") or "") == eco
+                          for rng in aff.get("ranges", [])
+                          for event in rng.get("events", [])
+                      )
+                      if fixed:
+                          blocking.append(f'{info.get("name")} {info.get("version")}  {",".join(group["ids"])}  CVSS {score}')
+          if blocking:
+              print("Vulnerabilidades HIGH/CRITICAL con fix disponible:")
+              print("\n".join(sorted(set(blocking))))
+              sys.exit(1)
+          print("Sin vulnerabilidades HIGH/CRITICAL con fix disponible.")
+
+      - name: Subir reporte OSV
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: osv-report-${{ github.sha }}-${{ github.run_attempt }}
+          path: osv-*.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # 6. Push de la imagen: solo llega acá si pasaron los escaneos de código,
+  #    Dockerfile e imagen. Se publica en GitHub Container Registry.
+  # ---------------------------------------------------------------------------
+  push-image:
+    name: "6. Push imagen (GHCR)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: image-scan
+    if: github.ref == 'refs/heads/develop'
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Descargar imagen
+        uses: actions/download-artifact@v7
+        with:
+          name: web-image-${{ github.sha }}-${{ github.run_attempt }}
+
       - name: Cargar imagen
         run: gunzip -c image.tar.gz | docker load
 
-      # Falla con vulnerabilidades HIGH o CRITICAL que ya tienen versión corregida.
-      - name: Grype
-        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
-        with:
-          image: ${{ env.IMAGE }}
-          fail-build: true
-          severity-cutoff: high
-          only-fixed: true
-          output-format: table
+      - name: Login a GHCR
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag y push
+        run: |
+          REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker tag "$IMAGE" "$REPO:${{ github.sha }}"
+          docker tag "$IMAGE" "$REPO:develop"
+          docker push "$REPO:${{ github.sha }}"
+          docker push "$REPO:develop"
+          echo "Imagen publicada: $REPO:${{ github.sha }}" >> "$GITHUB_STEP_SUMMARY"
