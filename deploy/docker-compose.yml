@@ -1,0 +1,334 @@
+# EntradasYa: los 8 microservicios en Docker Compose.
+#
+# Red: todo corre en la red interna "intranet". Ningún backend publica puertos; la ÚNICA
+# puerta de entrada es web (Nginx), que sirve la SPA y enruta /api/* a los backends por
+# la red interna (ver ../nginx.conf). payments y notification ni siquiera pasan por
+# Nginx: solo orders los llama.
+#
+# Imágenes: por defecto se usan las publicadas en GHCR por cada pipeline, firmadas con
+# cosign. scripts/levantar.sh verifica las firmas ANTES de levantar. Con
+# `docker compose build` se pueden construir desde el código (repos hermanos).
+#
+# Uso rápido (desde esta carpeta):
+#   ./scripts/generar-env.sh     # una sola vez: .env con claves y llaves JWT
+#   ./scripts/levantar.sh        # verifica firmas, descarga imágenes y levanta todo
+#   http://localhost:8080
+
+name: entradasya
+
+x-backend: &backend
+  restart: unless-stopped
+  networks: [intranet]
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  tmpfs: [/tmp]
+
+x-healthcheck: &healthcheck
+  interval: 5s
+  timeout: 3s
+  retries: 5
+  start_period: 10s
+
+x-db-ready: &db-ready
+  postgres:
+    condition: service_healthy
+  migraciones:
+    condition: service_completed_successfully
+
+services:
+  # ---------------------------------------------------------------------------
+  # Infraestructura interna
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    networks: [intranet]
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Ejecuta scripts/generar-env.sh}
+      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD}
+      EVENTS_DB_PASSWORD: ${EVENTS_DB_PASSWORD}
+      ORDERS_DB_PASSWORD: ${ORDERS_DB_PASSWORD}
+      PAYMENTS_DB_PASSWORD: ${PAYMENTS_DB_PASSWORD}
+      TICKETS_DB_PASSWORD: ${TICKETS_DB_PASSWORD}
+      CHECKIN_DB_PASSWORD: ${CHECKIN_DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Crea las 6 bases y sus usuarios exclusivos (solo la primera vez, con el volumen vacío).
+      - ./postgres/01-crear-bases.sh:/docker-entrypoint-initdb.d/01-crear-bases.sh:ro
+      - ./postgres/create-databases.sql:/sql/create-databases.sql:ro
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "postgres"]
+
+  # Trabajo de una sola vez: aplica las migraciones SQL de cada servicio (las imágenes
+  # distroless no las incluyen). Lleva la cuenta en la tabla pgmigrations, la misma que
+  # usa node-pg-migrate, así que es idempotente. Al terminar sale con 0 y los backends
+  # arrancan (service_completed_successfully). Por eso usa restart on-failure y no
+  # unless-stopped: un trabajo que ya terminó bien no debe reiniciarse en bucle.
+  migraciones:
+    image: postgres:16-alpine
+    restart: on-failure
+    networks: [intranet]
+    entrypoint: ["sh", "/migrar.sh"]
+    environment:
+      AUTH_DB_PASSWORD: ${AUTH_DB_PASSWORD}
+      EVENTS_DB_PASSWORD: ${EVENTS_DB_PASSWORD}
+      ORDERS_DB_PASSWORD: ${ORDERS_DB_PASSWORD}
+      PAYMENTS_DB_PASSWORD: ${PAYMENTS_DB_PASSWORD}
+      TICKETS_DB_PASSWORD: ${TICKETS_DB_PASSWORD}
+      CHECKIN_DB_PASSWORD: ${CHECKIN_DB_PASSWORD}
+    volumes:
+      - ./postgres/migrar.sh:/migrar.sh:ro
+      - ../../entradasya-auth/migrations:/migrations/auth:ro
+      - ../../entradasya-events/migrations:/migrations/events:ro
+      - ../../entradasya-orders/migrations:/migrations/orders:ro
+      - ../../entradasya-payments/migrations:/migrations/payments:ro
+      - ../../entradasya-tickets/migrations:/migrations/tickets:ro
+      - ../../entradasya-checkin/migrations:/migrations/checkin:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # SMTP de pruebas para notification (no se expone: solo lo usa notification).
+  mailpit:
+    image: axllent/mailpit:v1.34.1
+    restart: unless-stopped
+    networks: [intranet]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "/mailpit", "readyz"]
+
+  # ---------------------------------------------------------------------------
+  # Microservicios (backends): sin "ports", solo accesibles dentro de la intranet
+  # ---------------------------------------------------------------------------
+  auth:
+    <<: *backend
+    image: ${AUTH_IMAGE:-ghcr.io/jalter-ego/entradasya-auth:develop}
+    build: ../../entradasya-auth
+    environment:
+      PORT: 3001
+      HOST: 0.0.0.0
+      DATABASE_URL: postgres://auth_user:${AUTH_DB_PASSWORD}@postgres:5432/auth_db
+      DATABASE_SSL: "false"
+      JWT_PRIVATE_KEY_FILE: /run/secrets/jwt_private_key
+      JWT_ALG: RS256
+      JWT_ISSUER: entradasya-auth
+      JWT_AUDIENCE: entradasya
+    secrets: [jwt_private_key]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3001/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+    depends_on: *db-ready
+
+  events:
+    <<: *backend
+    image: ${EVENTS_IMAGE:-ghcr.io/jalter-ego/entradasya-events:develop}
+    build: ../../entradasya-events
+    environment:
+      PORT: 3002
+      HOST: 0.0.0.0
+      DATABASE_URL: postgres://events_user:${EVENTS_DB_PASSWORD}@postgres:5432/events_db
+      DATABASE_SSL: "false"
+      CURRENCY: BOB
+      JWT_PUBLIC_KEY_FILE: /run/secrets/jwt_public_key
+      JWT_ALG: RS256
+      JWT_ISSUER: entradasya-auth
+      JWT_AUDIENCE: entradasya
+      INTERNAL_TOKEN_ORDERS: ${TOKEN_ORDERS_EVENTS}
+    secrets: [jwt_public_key]
+    volumes:
+      - event-covers:/app/data/event-covers
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3002/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+    depends_on: *db-ready
+
+  payments:
+    <<: *backend
+    image: ${PAYMENTS_IMAGE:-ghcr.io/jalter-ego/entradasya-payments:develop}
+    build: ../../entradasya-payments
+    environment:
+      PORT: 3004
+      HOST: 0.0.0.0
+      DATABASE_URL: postgres://payments_user:${PAYMENTS_DB_PASSWORD}@postgres:5432/payments_db
+      DATABASE_SSL: "false"
+      INTERNAL_TOKEN_ORDERS: ${TOKEN_ORDERS_PAYMENTS}
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3004/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+    depends_on: *db-ready
+
+  tickets:
+    <<: *backend
+    image: ${TICKETS_IMAGE:-ghcr.io/jalter-ego/entradasya-tickets:develop}
+    build: ../../entradasya-tickets
+    environment:
+      PORT: 3005
+      HOST: 0.0.0.0
+      DATABASE_URL: postgres://tickets_user:${TICKETS_DB_PASSWORD}@postgres:5432/tickets_db
+      DATABASE_SSL: "false"
+      DISPLAY_TIME_ZONE: America/La_Paz
+      JWT_PUBLIC_KEY_FILE: /run/secrets/jwt_public_key
+      JWT_ALG: RS256
+      JWT_ISSUER: entradasya-auth
+      JWT_AUDIENCE: entradasya
+      INTERNAL_TOKEN_ORDERS: ${TOKEN_ORDERS_TICKETS}
+      INTERNAL_TOKEN_CHECKIN: ${TOKEN_CHECKIN_TICKETS}
+    secrets: [jwt_public_key]
+    volumes:
+      - tickets-data:/app/data/tickets
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3005/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+    depends_on: *db-ready
+
+  checkin:
+    <<: *backend
+    image: ${CHECKIN_IMAGE:-ghcr.io/jalter-ego/entradasya-checkin:develop}
+    build: ../../entradasya-checkin
+    environment:
+      PORT: 3007
+      HOST: 0.0.0.0
+      DATABASE_URL: postgres://checkin_user:${CHECKIN_DB_PASSWORD}@postgres:5432/checkin_db
+      DATABASE_SSL: "false"
+      JWT_PUBLIC_KEY_FILE: /run/secrets/jwt_public_key
+      JWT_ALG: RS256
+      JWT_ISSUER: entradasya-auth
+      JWT_AUDIENCE: entradasya
+      TICKETS_URL: http://tickets:3005
+      INTERNAL_TOKEN_CHECKIN: ${TOKEN_CHECKIN_TICKETS}
+    secrets: [jwt_public_key]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3007/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+    depends_on:
+      <<: *db-ready
+      tickets:
+        condition: service_healthy
+
+  notification:
+    <<: *backend
+    image: ${NOTIFICATION_IMAGE:-ghcr.io/jalter-ego/entradasya-notification:develop}
+    build: ../../entradasya-notification
+    environment:
+      PORT: 3006
+      HOST: 0.0.0.0
+      INTERNAL_TOKEN_ORDERS: ${TOKEN_ORDERS_NOTIFICATIONS}
+      PUBLIC_WEB_URL: http://localhost:8080
+      MAIL_TIMEZONE: America/La_Paz
+      SMTP_HOST: mailpit
+      SMTP_PORT: 1025
+      SMTP_SECURE: "false"
+      SMTP_ALLOW_INSECURE: "true"
+      MAIL_FROM: EntradasYa <no-reply@entradasya.com>
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3006/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+    depends_on:
+      mailpit:
+        condition: service_healthy
+
+  orders:
+    <<: *backend
+    image: ${ORDERS_IMAGE:-ghcr.io/jalter-ego/entradasya-orders:dev}
+    build: ../../entradasya-orders
+    environment:
+      PORT: 3003
+      HOST: 0.0.0.0
+      DATABASE_URL: postgres://orders_user:${ORDERS_DB_PASSWORD}@postgres:5432/orders_db
+      DATABASE_SSL: "false"
+      JWT_PUBLIC_KEY_FILE: /run/secrets/jwt_public_key
+      JWT_ALG: RS256
+      JWT_ISSUER: entradasya-auth
+      JWT_AUDIENCE: entradasya
+      EVENTS_URL: http://events:3002
+      EVENTS_INTERNAL_TOKEN: ${TOKEN_ORDERS_EVENTS}
+      PAYMENTS_URL: http://payments:3004
+      PAYMENTS_INTERNAL_TOKEN: ${TOKEN_ORDERS_PAYMENTS}
+      TICKETS_URL: http://tickets:3005
+      TICKETS_INTERNAL_TOKEN: ${TOKEN_ORDERS_TICKETS}
+      NOTIFICATIONS_URL: http://notification:3006
+      NOTIFICATIONS_INTERNAL_TOKEN: ${TOKEN_ORDERS_NOTIFICATIONS}
+    secrets: [jwt_public_key]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:3003/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+    depends_on:
+      <<: *db-ready
+      events:
+        condition: service_healthy
+      payments:
+        condition: service_healthy
+      tickets:
+        condition: service_healthy
+      notification:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # Web: ÚNICA puerta de entrada (único servicio con "ports")
+  # ---------------------------------------------------------------------------
+  web:
+    image: ${WEB_IMAGE:-ghcr.io/jalter-ego/entradasya-web:develop}
+    build: ..
+    restart: unless-stopped
+    networks: [intranet]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "8080:8080"
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/health"]
+    depends_on:
+      auth:
+        condition: service_healthy
+      events:
+        condition: service_healthy
+      orders:
+        condition: service_healthy
+      tickets:
+        condition: service_healthy
+      checkin:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # Falco: seguridad en tiempo de ejecución. Observa las llamadas al sistema de TODOS
+  # los contenedores desde el kernel (driver modern_ebpf, funciona en WSL2/Docker
+  # Desktop sin compilar módulos) y alerta con las reglas de falco/falco_rules.local.yaml.
+  # No necesita red: lee el kernel y el socket de Docker (para saber qué contenedor es).
+  # ---------------------------------------------------------------------------
+  falco:
+    image: falcosecurity/falco:0.45.2
+    restart: unless-stopped
+    privileged: true
+    network_mode: none
+    command:
+      - falco
+      - -o
+      - engine.kind=modern_ebpf
+      - -o
+      - rule_matching=all
+    volumes:
+      - /var/run/docker.sock:/host/var/run/docker.sock
+      - /proc:/host/proc:ro
+      - /etc:/host/etc:ro
+      - ./falco/falco_rules.local.yaml:/etc/falco/falco_rules.local.yaml:ro
+    healthcheck:
+      <<: *healthcheck
+      start_period: 30s
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/healthz"]
+
+networks:
+  intranet:
+    driver: bridge
+
+volumes:
+  pgdata:
+  event-covers:
+  tickets-data:
+
+secrets:
+  jwt_private_key:
+    file: ./keys/auth-private.pem
+  jwt_public_key:
+    file: ./keys/auth-public.pem
