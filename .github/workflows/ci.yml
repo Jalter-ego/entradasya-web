@@ -6,7 +6,8 @@ name: Web CI
 #   3. Seguridad: Dockerfile Terrascan (Tenable)
 #   4. Build imagen          docker build y se guarda la imagen como artifact
 #   5. Seguridad: imagen     OSV-Scanner
-#   6. Push imagen           solo si todo lo anterior pasó (GHCR)
+#   6. Push imagen           solo si todo lo anterior pasó (GHCR) y firma con cosign
+#   7. Verificar firma       cosign verify con la llave pública; falla si no está firmada
 # Si una etapa falla (por ejemplo un escaneo encuentra un problema), las siguientes no corren.
 
 on:
@@ -289,6 +290,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
     env:
       IMAGE: entradasya-web:${{ github.sha }}
     steps:
@@ -306,10 +309,57 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Tag y push
+        id: push
         run: |
           REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker tag "$IMAGE" "$REPO:${{ github.sha }}"
           docker tag "$IMAGE" "$REPO:develop"
           docker push "$REPO:${{ github.sha }}"
           docker push "$REPO:develop"
-          echo "Imagen publicada: $REPO:${{ github.sha }}" >> "$GITHUB_STEP_SUMMARY"
+          DIGEST=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$REPO:${{ github.sha }}" | grep "^$REPO@")
+          test -n "$DIGEST" || { echo "No se encontró el digest de $REPO"; exit 1; }
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Imagen publicada: $DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Instalar cosign
+        uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      # Firma con la llave privada (secret). Se firma el DIGEST (inmutable), no el tag:
+      # un tag se puede mover a otra imagen, el digest no.
+      - name: Firmar imagen (cosign con par de llaves)
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          test -n "$COSIGN_PRIVATE_KEY" || { echo "::error::Falta el secret COSIGN_PRIVATE_KEY"; exit 1; }
+          cosign sign --yes --key env://COSIGN_PRIVATE_KEY "$DIGEST"
+          echo "Imagen firmada: $DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # 7. Verificación de la firma: antes de dar por buena la imagen se valida con la
+  #    llave pública. Si la imagen no está firmada o fue alterada, el pipeline falla.
+  # ---------------------------------------------------------------------------
+  verify-signature:
+    name: "7. Verificar firma (cosign)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: push-image
+    permissions:
+      contents: read
+    steps:
+      - name: Instalar cosign
+        uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Verificar firma antes de usar la imagen
+        env:
+          COSIGN_PUBLIC_KEY: ${{ secrets.COSIGN_PUBLIC_KEY }}
+          DIGEST: ${{ needs.push-image.outputs.digest }}
+        run: |
+          test -n "$COSIGN_PUBLIC_KEY" || { echo "::error::Falta el secret COSIGN_PUBLIC_KEY"; exit 1; }
+          cosign verify --key env://COSIGN_PUBLIC_KEY "$DIGEST" --output text
+          echo "Firma válida: $DIGEST" >> "$GITHUB_STEP_SUMMARY"
