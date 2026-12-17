@@ -1,0 +1,146 @@
+# auth: registro, login y emisión de JWT (P3 · C3).
+#
+# - Service ClusterIP: sin IP pública; solo lo alcanza web (Nginx) dentro del clúster.
+# - Es el ÚNICO servicio que monta la llave PRIVADA de JWT (solo esa key del Secret).
+# - Imagen distroless nonroot (uid 65532), firmada con cosign en su pipeline.
+# - /health consulta la base. Por eso:
+#     readiness /health -> si Postgres no responde, se saca del Service (no recibe tráfico)
+#     liveness  TCP     -> solo reinicia si el proceso se colgó; una caída de Postgres NO
+#                          provoca reinicios en bucle de auth.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth
+  namespace: entradasya
+  labels:
+    app: auth
+    app.kubernetes.io/part-of: entradasya
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: auth
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: auth
+        app.kubernetes.io/part-of: entradasya
+    spec:
+      # auth no habla con la API de Kubernetes: sin token de ServiceAccount montado.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # Permite que el usuario 65532 lea la llave (archivo 0440, grupo 65532).
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      # Reparte las 2 réplicas entre nodos cuando hay más de uno.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: auth
+      containers:
+        - name: auth
+          image: ghcr.io/jalter-ego/entradasya-auth:develop
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 3001
+          env:
+            - name: PORT
+              value: "3001"
+            - name: HOST
+              value: 0.0.0.0
+            - name: AUTH_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: AUTH_DB_PASSWORD }
+            # Las contraseñas son hex (openssl rand -hex): no necesitan codificarse en la URL.
+            - name: DATABASE_URL
+              value: postgres://auth_user:$(AUTH_DB_PASSWORD)@postgres:5432/auth_db
+            - name: DATABASE_SSL
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: DATABASE_SSL }
+            - name: JWT_ALG
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: JWT_ALG }
+            - name: JWT_ISSUER
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: JWT_ISSUER }
+            - name: JWT_AUDIENCE
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: JWT_AUDIENCE }
+            - name: JWT_PRIVATE_KEY_FILE
+              value: /run/secrets/jwt/auth-private.pem
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          livenessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: jwt-private
+              mountPath: /run/secrets/jwt
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        # Solo la key auth-private.pem del Secret jwt-keys (la pública no se monta aquí).
+        - name: jwt-private
+          secret:
+            secretName: jwt-keys
+            defaultMode: 0440
+            items:
+              - key: auth-private.pem
+                path: auth-private.pem
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth
+  namespace: entradasya
+  labels:
+    app: auth
+    app.kubernetes.io/part-of: entradasya
+spec:
+  type: ClusterIP
+  selector:
+    app: auth
+  ports:
+    - name: http
+      port: 3001
+      targetPort: http

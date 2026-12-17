@@ -1,0 +1,53 @@
+# Configuración NO secreta compartida por los microservicios (P3 · C1).
+#
+# Lo secreto (contraseñas, tokens, llaves JWT, credenciales de Gmail) NO va aquí:
+# va en los Secrets que crea scripts/crear-secrets.sh (ver secrets.example.yaml).
+#
+# Uso recomendado (mínimo privilegio): cada Deployment toma solo las claves que usa con
+# `configMapKeyRef`. `envFrom` también funciona, pero le pasa todas las claves a todos.
+#
+# Las URLs internas usan el nombre del Service (DNS de Kubernetes dentro del namespace
+# entradasya), igual que en Docker Compose, así que el código no cambia.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: entradasya-config
+  namespace: entradasya
+  labels:
+    app.kubernetes.io/part-of: entradasya
+data:
+  # Base de datos: Postgres corre dentro del clúster, sin TLS (tráfico interno ClusterIP).
+  DATABASE_SSL: "false"
+
+  # JWT: auth firma con la llave privada; el resto valida con la pública.
+  JWT_ALG: RS256
+  JWT_ISSUER: entradasya-auth
+  JWT_AUDIENCE: entradasya
+
+  # Negocio / formato
+  CURRENCY: BOB
+  DISPLAY_TIME_ZONE: America/La_Paz
+  MAIL_TIMEZONE: America/La_Paz
+
+  # Correo real por Gmail (lo usa solo notification). Usuario, App Password y remitente
+  # van en el Secret smtp-credentials. 465 exige SMTP_SECURE=true (TLS directo).
+  SMTP_HOST: smtp.gmail.com
+  SMTP_PORT: "465"
+  SMTP_SECURE: "true"
+  # Debe ser menor que HTTP_TIMEOUT_MS de orders (5000 por defecto).
+  SMTP_TIMEOUT_MS: "4000"
+
+  # URL pública de la web, para el enlace del correo. Al tener el DNS del LoadBalancer:
+  #   kubectl -n entradasya patch configmap entradasya-config \
+  #     -p '{"data":{"PUBLIC_WEB_URL":"http://<DNS-del-LB>"}}'
+  #   kubectl -n entradasya rollout restart deployment notification
+  PUBLIC_WEB_URL: http://localhost:8080
+
+  # URLs internas entre servicios (Services ClusterIP)
+  AUTH_URL: http://auth:3001
+  EVENTS_URL: http://events:3002
+  ORDERS_URL: http://orders:3003
+  PAYMENTS_URL: http://payments:3004
+  TICKETS_URL: http://tickets:3005
+  NOTIFICATIONS_URL: http://notification:3006
+  CHECKIN_URL: http://checkin:3007
