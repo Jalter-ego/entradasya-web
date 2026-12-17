@@ -1,0 +1,184 @@
+# Aislamiento de red interno (P3 · C4). Modelo: "denegar todo y abrir solo lo necesario".
+#
+# Grafo de llamadas real (sale de nginx.conf y del docker-compose):
+#   Internet ──► web:8080 ──► auth, events, orders, tickets, checkin
+#   orders   ──► events, payments, tickets, notification
+#   checkin  ──► tickets
+#   auth, events, orders, payments, tickets, checkin, Job migraciones ──► postgres:5432
+#   (notification no usa base; sale a smtp.gmail.com:465)
+#
+# Se controla la ENTRADA (ingress) de cada pod. Las salidas no se restringen para no romper
+# el DNS (kube-dns) ni el SMTP de Gmail.
+#
+# Contrato de etiquetas: cada pod lleva `app: <nombre-del-service>` y el Job de
+# migraciones `app: migraciones` (en su template).
+#
+# IMPORTANTE: una NetworkPolicy solo funciona si el CNI la hace cumplir; si no, se aplica
+# sin error y NO bloquea nada.
+#   - EKS: add-on vpc-cni con enableNetworkPolicy=true (o Calico).
+#   - AKS: --network-policy azure|calico|cilium al crear el clúster.
+#   - Local: kind (kindnet >= 0.24) o minikube --cni=calico. Docker Desktop (kubeadm) NO.
+# Probar:  ver deploy/k8s/README-P3.md (sección NetworkPolicies).
+#
+# Los probes del kubelet llegan desde el nodo y los CNI habituales los permiten.
+
+# 1) Base: ningún pod del namespace acepta conexiones si otra regla no lo permite.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: entradasya
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+# 2) web: única puerta pública (detrás del Service LoadBalancer).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-desde-internet
+  namespace: entradasya
+spec:
+  podSelector:
+    matchLabels: { app: web }
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - { protocol: TCP, port: 8080 }
+---
+# 3) auth: solo desde web.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: auth-desde-web
+  namespace: entradasya
+spec:
+  podSelector:
+    matchLabels: { app: auth }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: web } }
+      ports:
+        - { protocol: TCP, port: 3001 }
+---
+# 4) events: desde web (catálogo) y orders (cupos / reservas).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: events-desde-web-orders
+  namespace: entradasya
+spec:
+  podSelector:
+    matchLabels: { app: events }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - { key: app, operator: In, values: [web, orders] }
+      ports:
+        - { protocol: TCP, port: 3002 }
+---
+# 5) orders: solo desde web.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: orders-desde-web
+  namespace: entradasya
+spec:
+  podSelector:
+    matchLabels: { app: orders }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: web } }
+      ports:
+        - { protocol: TCP, port: 3003 }
+---
+# 6) payments: interno puro, solo orders.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: payments-desde-orders
+  namespace: entradasya
+spec:
+  podSelector:
+    matchLabels: { app: payments }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: orders } }
+      ports:
+        - { protocol: TCP, port: 3004 }
+---
+# 7) tickets: desde web (mis entradas, PDF), orders (emisión) y checkin (validación).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tickets-desde-web-orders-checkin
+  namespace: entradasya
+spec:
+  podSelector:
+    matchLabels: { app: tickets }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - { key: app, operator: In, values: [web, orders, checkin] }
+      ports:
+        - { protocol: TCP, port: 3005 }
+---
+# 8) notification: interno puro, solo orders.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: notification-desde-orders
+  namespace: entradasya
+spec:
+  podSelector:
+    matchLabels: { app: notification }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: orders } }
+      ports:
+        - { protocol: TCP, port: 3006 }
+---
+# 9) checkin: solo desde web (portero).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: checkin-desde-web
+  namespace: entradasya
+spec:
+  podSelector:
+    matchLabels: { app: checkin }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: web } }
+      ports:
+        - { protocol: TCP, port: 3007 }
+---
+# 10) postgres: solo los 6 backends con base y el Job de migraciones.
+#     web, notification y cualquier pod intruso no llegan a la base.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-desde-backends
+  namespace: entradasya
+spec:
+  podSelector:
+    matchLabels: { app: postgres }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [auth, events, orders, payments, tickets, checkin, migraciones]
+      ports:
+        - { protocol: TCP, port: 5432 }
