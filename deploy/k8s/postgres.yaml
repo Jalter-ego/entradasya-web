@@ -1,0 +1,291 @@
+# PostgreSQL compartido para las 6 bases aisladas de EntradasYa (P2 · B1, B2, B3).
+#
+# - StatefulSet con volumeClaimTemplates (EBS/PV persistente): si el pod postgres-0 se borra
+#   o se reprograma en otro nodo, conserva los datos intactos.
+# - PGDATA apunta a una subcarpeta (/var/lib/postgresql/data/pgdata) para evitar el error
+#   de initdb por el directorio lost+found en volúmenes ext4 nuevos (AWS EBS / Azure Disk).
+# - Service ClusterIP (puerto 5432): sin IP pública; protegido por NetworkPolicy (solo los
+#   6 backends con BD y el Job de migraciones llegan aquí).
+# - Corre sin root (uid/gid 70 de postgres:16-alpine) y raíz en solo lectura.
+# - El ConfigMap postgres-init replica deploy/postgres/{01-crear-bases.sh,create-databases.sql}
+#   para que `kubectl apply -f deploy/k8s/postgres.yaml` sea autosuficiente.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  namespace: entradasya
+  labels:
+    app: postgres
+    app.kubernetes.io/part-of: entradasya
+data:
+  01-crear-bases.sh: |
+    #!/bin/sh
+    # Se ejecuta UNA vez, cuando Postgres arranca con el volumen vacío
+    # (docker-entrypoint-initdb.d). Crea las 6 bases y sus usuarios exclusivos con
+    # create-databases.sql; las claves llegan desde el Secret db-passwords.
+    set -eu
+
+    psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres -f /sql/create-databases.sql \
+      -v auth_password="$AUTH_DB_PASSWORD" \
+      -v events_password="$EVENTS_DB_PASSWORD" \
+      -v orders_password="$ORDERS_DB_PASSWORD" \
+      -v payments_password="$PAYMENTS_DB_PASSWORD" \
+      -v tickets_password="$TICKETS_DB_PASSWORD" \
+      -v checkin_password="$CHECKIN_DB_PASSWORD"
+  create-databases.sql: |
+    -- EntradasYa — Crea las seis bases y sus usuarios exclusivos.
+    -- Fuente original: deploy/postgres/create-databases.sql (idempotente).
+    \set ON_ERROR_STOP on
+
+    \if :{?with_test_dbs}
+    \else
+      \set with_test_dbs 0
+    \endif
+
+    -- 1. Usuarios: LOGIN, sin privilegios de administración.
+    CREATE TEMP TABLE ey_services (service text, db text, usr text, pw text);
+    INSERT INTO ey_services VALUES
+      ('auth',     'auth_db',     'auth_user',     :'auth_password'),
+      ('events',   'events_db',   'events_user',   :'events_password'),
+      ('orders',   'orders_db',   'orders_user',   :'orders_password'),
+      ('payments', 'payments_db', 'payments_user', :'payments_password'),
+      ('tickets',  'tickets_db',  'tickets_user',  :'tickets_password'),
+      ('checkin',  'checkin_db',  'checkin_user',  :'checkin_password');
+
+    DO $$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM ey_services WHERE length(pw) < 12) THEN
+        RAISE EXCEPTION 'Cada clave debe tener al menos 12 caracteres';
+      END IF;
+    END $$;
+
+    SELECT format('CREATE ROLE %I', usr)
+      FROM ey_services
+     WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = usr) \gexec
+
+    SELECT format(
+             'ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD %L',
+             usr, pw)
+      FROM ey_services \gexec
+
+    -- 2. Bases (y, con with_test_dbs=1, bases desechables <servicio>_test).
+    CREATE TEMP TABLE ey_databases (db text, usr text);
+    INSERT INTO ey_databases SELECT db, usr FROM ey_services;
+    INSERT INTO ey_databases
+      SELECT service || '_test', usr FROM ey_services WHERE :with_test_dbs::int = 1;
+
+    SELECT format('CREATE DATABASE %I OWNER %I ENCODING %L TEMPLATE template0', db, usr, 'UTF8')
+      FROM ey_databases
+     WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = db) \gexec
+
+    -- 3. Aislamiento: solo su dueño puede conectarse a cada base.
+    SELECT format('ALTER DATABASE %I OWNER TO %I', db, usr) FROM ey_databases \gexec
+    SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', db) FROM ey_databases \gexec
+    SELECT format('GRANT CONNECT, TEMPORARY ON DATABASE %I TO %I', db, usr) FROM ey_databases \gexec
+
+    -- 4. El dueño de cada base también es dueño de su schema public (PostgreSQL 15+).
+    \connect auth_db
+    ALTER SCHEMA public OWNER TO auth_user;
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    \connect events_db
+    ALTER SCHEMA public OWNER TO events_user;
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    \connect orders_db
+    ALTER SCHEMA public OWNER TO orders_user;
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    \connect payments_db
+    ALTER SCHEMA public OWNER TO payments_user;
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    \connect tickets_db
+    ALTER SCHEMA public OWNER TO tickets_user;
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    \connect checkin_db
+    ALTER SCHEMA public OWNER TO checkin_user;
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+
+    \if :with_test_dbs
+    \connect auth_test
+    ALTER SCHEMA public OWNER TO auth_user;
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    \connect events_test
+    ALTER SCHEMA public OWNER TO events_user;
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    \connect orders_test
+    ALTER SCHEMA public OWNER TO orders_user;
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    \connect payments_test
+    ALTER SCHEMA public OWNER TO payments_user;
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    \connect tickets_test
+    ALTER SCHEMA public OWNER TO tickets_user;
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    \connect checkin_test
+    ALTER SCHEMA public OWNER TO checkin_user;
+    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+    \endif
+
+    \echo 'Listo: seis bases y seis usuarios exclusivos preparados.'
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: entradasya
+  labels:
+    app: postgres
+    app.kubernetes.io/part-of: entradasya
+spec:
+  type: ClusterIP
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: entradasya
+  labels:
+    app: postgres
+    app.kubernetes.io/part-of: entradasya
+spec:
+  serviceName: postgres
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+        app.kubernetes.io/part-of: entradasya
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_DB
+              value: postgres
+            # Subcarpeta obligatoria en volúmenes ext4 (EBS/Azure Disk traen lost+found).
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: POSTGRES_PASSWORD }
+            - name: AUTH_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: AUTH_DB_PASSWORD }
+            - name: EVENTS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: EVENTS_DB_PASSWORD }
+            - name: ORDERS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: ORDERS_DB_PASSWORD }
+            - name: PAYMENTS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: PAYMENTS_DB_PASSWORD }
+            - name: TICKETS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: TICKETS_DB_PASSWORD }
+            - name: CHECKIN_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: CHECKIN_DB_PASSWORD }
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          # -h 127.0.0.1 obliga a probar TCP 5432: evita pasar Ready durante initdb
+          # (mientras corre 01-crear-bases.sh solo existe el socket Unix).
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres", "-d", "postgres"]
+            periodSeconds: 3
+            timeoutSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres", "-d", "postgres"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres", "-d", "postgres"]
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+            - name: run-postgres
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+            - name: init-script
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            - name: init-sql
+              mountPath: /sql
+              readOnly: true
+      volumes:
+        - name: run-postgres
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: init-script
+          configMap:
+            name: postgres-init
+            defaultMode: 0755
+            items:
+              - key: 01-crear-bases.sh
+                path: 01-crear-bases.sh
+        - name: init-sql
+          configMap:
+            name: postgres-init
+            defaultMode: 0444
+            items:
+              - key: create-databases.sql
+                path: create-databases.sql
+  # Sin storageClassName fijo: usa la StorageClass por defecto (EKS gp2/gp3, AKS o kind/minikube).
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+        labels:
+          app: postgres
+          app.kubernetes.io/part-of: entradasya
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 10Gi
