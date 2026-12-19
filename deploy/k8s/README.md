@@ -20,6 +20,8 @@ mismas imágenes firmadas (Cosign) que usa Docker Compose. Sin cambios de códig
 
 ```bash
 aws configure                     # Access Key, Secret Key y región us-east-2
+# Si tus credenciales están en un perfil con nombre (aws configure list-profiles):
+export AWS_PROFILE=<tu-perfil>    # vale para eksctl, kubectl y aws en esa terminal
 aws sts get-caller-identity       # comprueba que las credenciales funcionan
 
 eksctl create cluster -f deploy/k8s/infra-eks/cluster-eks.yaml
