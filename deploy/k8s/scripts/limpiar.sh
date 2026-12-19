@@ -13,7 +13,6 @@
 #   --borrar-cluster   después de limpiar, ejecuta eksctl delete cluster
 #   --si               no pide confirmación
 set -euo pipefail
-export MSYS_NO_PATHCONV=1
 
 NS="${NAMESPACE:-entradasya}"
 K8S="$(cd "$(dirname "$0")/.." && pwd)"

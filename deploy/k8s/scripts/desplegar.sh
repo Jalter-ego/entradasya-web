@@ -19,7 +19,6 @@
 #   --sin-smtp         crea los Secrets sin smtp-credentials (notification no arranca)
 #   --sin-verificar    salta Cosign (solo para pruebas locales; NO en la entrega)
 set -euo pipefail
-export MSYS_NO_PATHCONV=1
 
 NS="${NAMESPACE:-entradasya}"
 K8S="$(cd "$(dirname "$0")/.." && pwd)"
