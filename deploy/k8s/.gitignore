@@ -1,0 +1,8 @@
+# Nunca subir secretos reales ni credenciales del clúster.
+secrets.yaml
+*.secret.yaml
+*.pem
+*.key
+*.env
+kubeconfig*
+.imagenes-verificadas.env

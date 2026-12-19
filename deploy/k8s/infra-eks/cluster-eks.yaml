@@ -1,0 +1,41 @@
+# Receta reproducible del clúster AWS EKS de EntradasYa (P1 · A1).
+# Sirve para cualquier cuenta de AWS: no lleva Account ID ni ARNs fijos.
+#
+#   eksctl create cluster -f deploy/k8s/infra-eks/cluster-eks.yaml        (~15-20 min)
+#   kubectl apply -f deploy/k8s/infra-eks/storageclass-gp3.yaml
+#   ...
+#   eksctl delete cluster -f deploy/k8s/infra-eks/cluster-eks.yaml        (al terminar)
+#
+# Costo aproximado mientras existe: control plane ~0.10 USD/h + 2 × t3.medium
+# ~0.083 USD/h + Load Balancer ~0.025 USD/h + discos EBS. DESTRUIRLO al terminar.
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: entradasya
+  region: us-east-2          # Ohio. Cambiar aquí si se usa otra región.
+  tags:
+    proyecto: entradasya
+    equipo: by-coders
+
+# OIDC: permite dar permisos de IAM a cuentas de servicio (lo necesita el driver EBS).
+iam:
+  withOIDC: true
+
+# Driver de discos EBS: sin él, los PVC (postgres, events, tickets) quedan en Pending.
+addons:
+  - name: aws-ebs-csi-driver
+    wellKnownPolicies:
+      ebsCSIController: true   # crea el rol IAM con AmazonEBSCSIDriverPolicy
+
+managedNodeGroups:
+  - name: nodos
+    instanceType: t3.medium    # 17 pods por nodo (t3.small solo admite 11)
+    desiredCapacity: 2
+    minSize: 2
+    maxSize: 3
+    volumeSize: 20
+    labels:
+      proyecto: entradasya
+    tags:
+      proyecto: entradasya
