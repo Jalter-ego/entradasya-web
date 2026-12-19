@@ -36,7 +36,7 @@ misma cuenta):
 aws eks update-kubeconfig --region us-east-2 --name entradasya
 ```
 
-La receta crea 2 nodos `t3.medium`, OIDC y el add-on `aws-ebs-csi-driver` con su rol IAM.
+La receta crea 2 nodos `c7i-flex.large` (permitidos también en cuentas con plan gratuito), OIDC y el add-on `aws-ebs-csi-driver` con su rol IAM.
 `storageclass-gp3.yaml` deja `gp3` como clase por defecto: desde EKS 1.30, `gp2` ya no lo
 es y los PVC quedarían en `Pending`.
 

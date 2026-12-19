@@ -6,8 +6,8 @@
 #   ...
 #   eksctl delete cluster -f deploy/k8s/infra-eks/cluster-eks.yaml        (al terminar)
 #
-# Costo aproximado mientras existe: control plane ~0.10 USD/h + 2 × t3.medium
-# ~0.083 USD/h + Load Balancer ~0.025 USD/h + discos EBS. DESTRUIRLO al terminar.
+# Costo aproximado mientras existe: control plane ~0.10 USD/h + 2 × c7i-flex.large
+# ~0.085 USD/h + Load Balancer ~0.025 USD/h + discos EBS. DESTRUIRLO al terminar.
 apiVersion: eksctl.io/v1alpha5
 kind: ClusterConfig
 
@@ -30,7 +30,9 @@ addons:
 
 managedNodeGroups:
   - name: nodos
-    instanceType: t3.medium    # 17 pods por nodo (t3.small solo admite 11)
+    # c7i-flex.large: 2 vCPU / 4 GiB (como t3.medium), 29 pods por nodo y SÍ permitido
+    # en cuentas con plan gratuito de AWS (t3.medium falla: "not eligible for Free Tier").
+    instanceType: c7i-flex.large
     desiredCapacity: 2
     minSize: 2
     maxSize: 3
