@@ -1,0 +1,95 @@
+# Configuración de Nginx para Kubernetes (P6 · F1).
+#
+# Es el mismo nginx.conf de la imagen (Docker Compose) con DOS cambios, para no reconstruir
+# la imagen firmada de entradasya-web:
+#   1) resolver: el DNS de Docker (127.0.0.11) no existe en Kubernetes -> kube-dns.
+#   2) upstreams con FQDN (<svc>.entradasya.svc.cluster.local): el `resolver` de Nginx NO usa
+#      los dominios `search` de /etc/resolv.conf, así que "http://auth:3001" no resolvería.
+#
+# Se usa `set $up ...; proxy_pass $up;` (resolución en tiempo de petición, cada 10s):
+#   - Nginx arranca aunque un backend aún no exista o esté caído (no falla al iniciar).
+#   - Si un Service cambia de ClusterIP, Nginx lo detecta sin reiniciar.
+#
+# web.yaml lo monta con subPath en /etc/nginx/http.d/default.conf (reemplaza el de la imagen).
+# Tras editarlo:  kubectl -n entradasya rollout restart deployment web
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-k8s-conf
+  namespace: entradasya
+  labels:
+    app: web
+    app.kubernetes.io/part-of: entradasya
+data:
+  default.conf: |
+    # Gateway público: sirve la SPA y enruta las 5 APIs públicas por los Services ClusterIP.
+    # payments y notification no se exponen; /internal/* queda bloqueado.
+    server {
+        listen 8080;
+        root /usr/share/nginx/html;
+        index index.html;
+        server_tokens off;
+        client_max_body_size 10m;
+
+        # DNS del clúster (CoreDNS detrás del Service kube-dns).
+        resolver kube-dns.kube-system.svc.cluster.local valid=10s ipv6=off;
+        resolver_timeout 3s;
+
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-Id $request_id;
+        proxy_connect_timeout 3s;
+
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+        add_header Referrer-Policy strict-origin-when-cross-origin always;
+
+        gzip on;
+        gzip_types text/css application/javascript application/json image/svg+xml;
+
+        # Probes de Kubernetes: responde Nginx mismo, sin depender de los backends.
+        location = /health {
+            access_log off;
+            default_type application/json;
+            return 200 '{"status":"ok","service":"web"}';
+        }
+
+        location /api/auth {
+            set $up http://auth.entradasya.svc.cluster.local:3001;
+            proxy_pass $up;
+        }
+        location /api/events {
+            set $up http://events.entradasya.svc.cluster.local:3002;
+            proxy_pass $up;
+        }
+        location /api/orders {
+            set $up http://orders.entradasya.svc.cluster.local:3003;
+            proxy_pass $up;
+            proxy_read_timeout 120s;
+        }
+        location /api/tickets {
+            set $up http://tickets.entradasya.svc.cluster.local:3005;
+            proxy_pass $up;
+            proxy_read_timeout 30s;
+        }
+        location /api/checkin {
+            set $up http://checkin.entradasya.svc.cluster.local:3007;
+            proxy_pass $up;
+        }
+        location /internal {
+            return 404;
+        }
+        location /api {
+            return 404;
+        }
+        location /assets/ {
+            expires 1y;
+            add_header Cache-Control "public, immutable";
+        }
+        location / {
+            try_files $uri $uri/ /index.html;
+        }
+    }

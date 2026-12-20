@@ -1,0 +1,138 @@
+# web: SPA + gateway Nginx, ÚNICA puerta pública de EntradasYa (P6 · F2).
+#
+# - Service LoadBalancer 80 -> 8080: el único con IP/DNS público. En EKS crea un ELB; en
+#   Docker Desktop queda en localhost:80; en kind/minikube usar port-forward o tunnel.
+# - Misma imagen firmada de Docker Compose: la config de Kubernetes (kube-dns + FQDN) se
+#   monta desde el ConfigMap nginx-k8s-conf sobre /etc/nginx/http.d/default.conf.
+#   subPath NO se actualiza solo: tras cambiar el ConfigMap ->
+#     kubectl -n entradasya rollout restart deployment web
+# - Imagen Alpine + nginx sin root: usuario nginx (uid 101, gid 102). Con la raíz de solo
+#   lectura, Nginx solo escribe en 3 emptyDir: /run/nginx (pid), /var/lib/nginx/tmp
+#   (buffers de proxy y subida de portadas) y /tmp. Los logs ya van a stdout/stderr.
+# - /health lo responde Nginx sin consultar backends: un backend caído da 502 en su ruta,
+#   pero no reinicia web ni lo saca del LoadBalancer.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: entradasya
+  labels:
+    app: web
+    app.kubernetes.io/part-of: entradasya
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: web
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: web
+        app.kubernetes.io/part-of: entradasya
+    spec:
+      # web no habla con la API de Kubernetes: sin token de ServiceAccount montado.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 102
+        seccompProfile:
+          type: RuntimeDefault
+      # Reparte las 2 réplicas entre nodos: si cae un nodo, la web sigue en línea.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: web
+      containers:
+        - name: web
+          image: ghcr.io/jalter-ego/entradasya-web:develop
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 2
+            failureThreshold: 15
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          lifecycle:
+            # Da tiempo a que el LoadBalancer deje de enviar tráfico antes de cerrar Nginx
+            # (la imagen usa STOPSIGNAL SIGQUIT: termina las peticiones en curso).
+            preStop:
+              exec:
+                command: ["sleep", "5"]
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: nginx-conf
+              mountPath: /etc/nginx/http.d/default.conf
+              subPath: default.conf
+              readOnly: true
+            - name: run-nginx
+              mountPath: /run/nginx
+            - name: nginx-tmp
+              mountPath: /var/lib/nginx/tmp
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: nginx-conf
+          configMap:
+            name: nginx-k8s-conf
+        - name: run-nginx
+          emptyDir:
+            sizeLimit: 1Mi
+        # client_max_body_size es 10m: deja margen para varias subidas de portadas a la vez.
+        - name: nginx-tmp
+          emptyDir:
+            sizeLimit: 128Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: entradasya
+  labels:
+    app: web
+    app.kubernetes.io/part-of: entradasya
+spec:
+  type: LoadBalancer
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
