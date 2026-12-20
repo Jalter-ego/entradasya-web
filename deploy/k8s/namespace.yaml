@@ -1,0 +1,9 @@
+# Namespace único de EntradasYa: todos los recursos de la aplicación viven aquí.
+# Los nombres de los Services se resuelven dentro de él igual que en Docker Compose
+# (http://events:3002, postgres:5432...), sin cambiar el código.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: entradasya
+  labels:
+    app.kubernetes.io/part-of: entradasya

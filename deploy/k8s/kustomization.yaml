@@ -1,0 +1,34 @@
+# Índice de los recursos de EntradasYa en Kubernetes (P1 · A2).
+#
+# El despliegue normal es con scripts/desplegar.sh, que aplica todo EN ORDEN y espera a
+# cada etapa (postgres → migraciones → backends → web). Este índice sirve para revisar o
+# validar todo junto:
+#   kubectl kustomize deploy/k8s                         # ver el YAML final
+#   kubectl apply -k deploy/k8s --dry-run=server         # validar contra el clúster
+#
+# No se incluyen:
+#   - secrets.example.yaml   solo referencia; los Secrets reales los crea crear-secrets.sh
+#   - migraciones-job.yaml   necesita los ConfigMaps de cargar-migraciones.sh y un Job no se
+#                            puede re-aplicar si ya existe: lo lanza desplegar.sh
+#   - infra-eks/             es la receta del clúster, no de la aplicación
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: entradasya
+
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - postgres.yaml
+  - auth.yaml
+  # Descomentar cada uno cuando su PR esté en develop:
+  # - events.yaml               # P4
+  # - tickets.yaml              # P4
+  # - orders.yaml               # P5
+  # - payments.yaml             # P5
+  # - notification.yaml         # P5
+  - checkin.yaml                # P6
+  - nginx-k8s-configmap.yaml    # P6
+  - web.yaml                    # P6
+  - network-policies.yaml
+  # - hpa-orders.yaml           # P5 (opcional)
