@@ -1,0 +1,6 @@
+# Estos archivos se ejecutan o se leen dentro de contenedores Linux: siempre LF.
+*.sh   text eol=lf
+*.sql  text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.pub  text eol=lf

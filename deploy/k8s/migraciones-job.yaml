@@ -1,0 +1,154 @@
+# Job de migraciones SQL para las 6 bases de EntradasYa (P2 · B4).
+#
+# - Equivalente en Kubernetes al servicio `migraciones` del docker-compose.yml.
+# - Prerrequisitos antes de aplicar este archivo:
+#     1) Secret `db-passwords` creado (./deploy/k8s/scripts/crear-secrets.sh)
+#     2) ConfigMaps `migrations-script` y `migrations-<svc>` creados
+#        (./deploy/k8s/scripts/cargar-migraciones.sh)
+#     3) `postgres.yaml` aplicado
+# - El initContainer espera a que postgres:5432 acepte conexiones TCP antes de correr
+#   migrar.sh (reemplaza `depends_on: service_healthy` de Docker Compose).
+# - Idempotente: migrar.sh registra cada archivo en la tabla `pgmigrations`.
+# - Etiqueta `app: migraciones` obligatoria para la NetworkPolicy `postgres-desde-backends`.
+# - Para re-ejecutar el Job tras nuevas migraciones:
+#     kubectl -n entradasya delete job migraciones --ignore-not-found
+#     kubectl apply -f deploy/k8s/migraciones-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migraciones
+  namespace: entradasya
+  labels:
+    app: migraciones
+    app.kubernetes.io/part-of: entradasya
+spec:
+  backoffLimit: 4
+  template:
+    metadata:
+      labels:
+        app: migraciones
+        app.kubernetes.io/part-of: entradasya
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: esperar-postgres
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -eu
+            - -c
+            - |
+              until pg_isready -h postgres -p 5432 -U postgres -d postgres; do
+                echo "Esperando a postgres:5432..."
+                sleep 2
+              done
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+      containers:
+        - name: migraciones
+          image: postgres:16-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/scripts/migrar.sh"]
+          env:
+            - name: HOME
+              value: /tmp
+            - name: AUTH_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: AUTH_DB_PASSWORD }
+            - name: EVENTS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: EVENTS_DB_PASSWORD }
+            - name: ORDERS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: ORDERS_DB_PASSWORD }
+            - name: PAYMENTS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: PAYMENTS_DB_PASSWORD }
+            - name: TICKETS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: TICKETS_DB_PASSWORD }
+            - name: CHECKIN_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: CHECKIN_DB_PASSWORD }
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: migrar-script
+              mountPath: /scripts
+              readOnly: true
+            - name: migrations-auth
+              mountPath: /migrations/auth
+              readOnly: true
+            - name: migrations-events
+              mountPath: /migrations/events
+              readOnly: true
+            - name: migrations-orders
+              mountPath: /migrations/orders
+              readOnly: true
+            - name: migrations-payments
+              mountPath: /migrations/payments
+              readOnly: true
+            - name: migrations-tickets
+              mountPath: /migrations/tickets
+              readOnly: true
+            - name: migrations-checkin
+              mountPath: /migrations/checkin
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+        - name: migrar-script
+          configMap:
+            name: migrations-script
+            defaultMode: 0555
+        - name: migrations-auth
+          configMap:
+            name: migrations-auth
+        - name: migrations-events
+          configMap:
+            name: migrations-events
+        - name: migrations-orders
+          configMap:
+            name: migrations-orders
+        - name: migrations-payments
+          configMap:
+            name: migrations-payments
+        - name: migrations-tickets
+          configMap:
+            name: migrations-tickets
+        - name: migrations-checkin
+          configMap:
+            name: migrations-checkin

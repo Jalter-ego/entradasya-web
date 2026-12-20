@@ -1,0 +1,102 @@
+# Reglas propias de EntradasYa para Falco (se cargan después de las reglas de serie).
+# Solo miran los contenedores de este compose (project name "entradasya").
+#
+# Demo en vivo: scripts/demo-falco.sh
+
+- macro: entradasya_container
+  condition: >
+    (container.name startswith "entradasya-"
+     and not container.name startswith "entradasya-falco")
+
+# Microservicios Node (imágenes distroless): en ejecución normal solo debe existir
+# su proceso node (PID 1) y el healthcheck que lanza Docker.
+- macro: entradasya_backend
+  condition: >
+    (entradasya_container
+     and container.name in (entradasya-auth-1, entradasya-events-1, entradasya-orders-1,
+                            entradasya-payments-1, entradasya-tickets-1, entradasya-checkin-1,
+                            entradasya-notification-1))
+
+# Proceso adicional dentro del contenedor: todo lo que no sea su proceso principal
+# (PID 1), como lo que se lanza con docker exec. Se excluye el propio runc, que aparece
+# un instante cada vez que arranca un contenedor ("runc init").
+- macro: entradasya_proceso_extra
+  condition: >
+    (proc.vpid != 1 and proc.exepath != runc and not proc.exepath endswith /runc)
+
+# Healthcheck que Docker ejecuta en los backends cada 5 s (ver docker-compose.yml).
+- macro: entradasya_healthcheck
+  condition: >
+    (proc.cmdline startswith "node -e fetch('http://127.0.0.1:"
+     and proc.cmdline contains "/health')")
+
+- list: entradasya_shells
+  items: [sh, ash, bash, dash, zsh, ksh, busybox]
+
+- list: entradasya_sensitive_files
+  items: [/etc/shadow, /etc/gshadow, /etc/sudoers, /run/secrets/jwt_private_key]
+
+# 1. Shell dentro de un contenedor (docker exec -it ... sh). Nadie debería abrir una
+#    shell en producción: es lo primero que hace un atacante tras entrar.
+- rule: EntradasYa - Shell en un contenedor
+  desc: Se abrió una shell (sh/bash) dentro de un contenedor de EntradasYa.
+  condition: >
+    spawned_process and entradasya_container
+    and proc.name in (entradasya_shells)
+    and entradasya_proceso_extra
+    and not (container.name = entradasya-postgres-1 and proc.pcmdline contains docker-entrypoint.sh)
+  output: >
+    [EntradasYa] Shell abierta en contenedor
+    (contenedor=%container.name imagen=%container.image.repository usuario=%user.name uid=%user.uid
+    terminal=%proc.tty comando=%proc.cmdline)
+  priority: WARNING
+  tags: [entradasya, shell, mitre_execution]
+
+# 2. Lectura de archivos sensibles: hashes de contraseñas del sistema o la llave
+#    privada con la que auth firma los JWT (solo el proceso node de auth la lee).
+- rule: EntradasYa - Lectura de archivo sensible
+  desc: Un proceso leyó un archivo sensible dentro de un contenedor de EntradasYa.
+  condition: >
+    open_read and entradasya_container
+    and fd.name in (entradasya_sensitive_files)
+    and not (container.name = entradasya-auth-1 and proc.vpid = 1)
+  output: >
+    [EntradasYa] Lectura de archivo sensible
+    (archivo=%fd.name contenedor=%container.name usuario=%user.name uid=%user.uid
+    proceso=%proc.name comando=%proc.cmdline)
+  priority: CRITICAL
+  tags: [entradasya, filesystem, mitre_credential_access]
+
+# 3. Modificación de archivos de la aplicación en ejecución (defacement de la web,
+#    código del backend o binarios del sistema). Las imágenes son inmutables: si algo
+#    escribe ahí, alguien está alterando el contenedor.
+- rule: EntradasYa - Modificación de archivos en ejecución
+  desc: Se escribió en archivos de la aplicación o del sistema dentro de un contenedor.
+  condition: >
+    open_write and entradasya_container
+    and (fd.name startswith /usr/share/nginx/html/
+         or fd.name startswith /etc/nginx/
+         or fd.name startswith /app/dist/
+         or fd.name startswith /app/node_modules/
+         or fd.directory in (/bin, /sbin, /usr/bin, /usr/sbin, /usr/local/bin))
+  output: >
+    [EntradasYa] Archivo modificado en contenedor en ejecución
+    (archivo=%fd.name contenedor=%container.name usuario=%user.name uid=%user.uid
+    comando=%proc.cmdline)
+  priority: CRITICAL
+  tags: [entradasya, filesystem, mitre_persistence]
+
+# 4. Proceso inesperado en un microservicio distroless (docker exec de cualquier
+#    binario que no sea el healthcheck). No tienen shell, pero sí node.
+- rule: EntradasYa - Proceso inesperado en microservicio
+  desc: Se ejecutó un proceso con docker exec en un backend que solo debería correr node.
+  condition: >
+    spawned_process and entradasya_backend
+    and entradasya_proceso_extra
+    and not entradasya_healthcheck
+  output: >
+    [EntradasYa] Proceso inesperado en microservicio
+    (contenedor=%container.name usuario=%user.name uid=%user.uid
+    comando=%proc.cmdline)
+  priority: WARNING
+  tags: [entradasya, process, mitre_execution]

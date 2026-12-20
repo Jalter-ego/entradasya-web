@@ -1,0 +1,365 @@
+name: Web CI
+
+# Etapas (misma estructura que el pipeline de clase), cada una espera a la anterior:
+#   1. CI                    pruebas, compilación y artifact
+#   2. Seguridad: código     Bearer (SAST)
+#   3. Seguridad: Dockerfile Terrascan (Tenable)
+#   4. Build imagen          docker build y se guarda la imagen como artifact
+#   5. Seguridad: imagen     OSV-Scanner
+#   6. Push imagen           solo si todo lo anterior pasó (GHCR) y firma con cosign
+#   7. Verificar firma       cosign verify con la llave pública; falla si no está firmada
+# Si una etapa falla (por ejemplo un escaneo encuentra un problema), las siguientes no corren.
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    name: "1. CI: Pruebas, compilación y artifacts"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CI: 'true'
+
+    steps:
+      - name: Obtener código
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Preparar Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24.15.0'
+          package-manager-cache: false
+
+      - name: Preparar pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: '11.5.1'
+          cache: true
+
+      - name: Instalar dependencias
+        run: pnpm install --frozen-lockfile
+
+      - name: Comprobar tipos
+        run: pnpm typecheck
+
+      - name: Ejecutar pruebas y generar reporte JUnit
+        run: pnpm test
+
+      - name: Compilar frontend
+        run: pnpm build
+
+      - name: Publicar artifact del frontend compilado
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-build-${{ github.sha }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publicar reporte de pruebas
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-tests-${{ github.sha }}-${{ github.run_attempt }}
+          path: reports/junit.xml
+          if-no-files-found: warn
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 2. Seguridad del código: Bearer (análisis estático / SAST)
+  # ---------------------------------------------------------------------------
+  code-scan:
+    name: "2. Seguridad: código (Bearer)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: test-and-build
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+
+      # Reporte completo en JSON (auditoría); no corta el pipeline, eso lo hace el paso siguiente.
+      - name: Bearer (reporte JSON)
+        run: |
+          docker run --rm -v "$PWD:/tmp/scan" bearer/bearer:v2.1.3 \
+            scan /tmp/scan --skip-path "tests,dist,node_modules" \
+            --format json --quiet --exit-code 0 > bearer-report.json
+
+      # Análisis estático (SAST) del código: inyecciones, criptografía débil, secretos,
+      # fuga de datos sensibles en logs... Muestra todos los hallazgos y falla con HIGH o CRITICAL.
+      - name: Bearer
+        run: |
+          docker run --rm -v "$PWD:/tmp/scan" bearer/bearer:v2.1.3 \
+            scan /tmp/scan --skip-path "tests,dist,node_modules" --exit-code 1 --fail-on-severity critical,high
+
+      - name: Subir reporte Bearer
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: bearer-report-${{ github.sha }}-${{ github.run_attempt }}
+          path: bearer-report.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # 3. Seguridad del Dockerfile: Terrascan (escáner open source de Tenable)
+  # ---------------------------------------------------------------------------
+  dockerfile-scan:
+    name: "3. Seguridad: Dockerfile (Terrascan - Tenable)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: code-scan
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # Mismo escaneo con salida JSON guardada como reporte; no corta el pipeline.
+      - name: Terrascan (reporte JSON)
+        run: |
+          docker run --rm -v "$PWD:/iac" -w /iac tenable/terrascan:1.19.9 \
+            scan -i docker -f Dockerfile --verbose \
+              -o json > terrascan-report.json || true
+
+      # Exit 3 = violaciones encontradas. Reglas omitidas (si hay), con justificación:
+      #   AC_DOCKER_0041  falso positivo: marca "FROM base AS ..." (referencia a una etapa
+      #                   interna del multi-stage, no una imagen) como si usara :latest.
+      #   AC_DOCKER_00024 el --chown es necesario: la imagen distroless corre como nonroot
+      #                   y debe poder escribir en su carpeta de datos (no tiene shell para
+      #                   hacer chown después).
+      - name: Terrascan
+        run: |
+          docker run --rm -v "$PWD:/iac" -w /iac tenable/terrascan:1.19.9 \
+            scan -i docker -f Dockerfile --verbose
+
+      - name: Subir reporte Terrascan
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: terrascan-report-${{ github.sha }}-${{ github.run_attempt }}
+          path: terrascan-report.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # 4. Build de la imagen Docker
+  # ---------------------------------------------------------------------------
+  docker-build:
+    name: "4. Build imagen Docker"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: dockerfile-scan
+    env:
+      IMAGE: entradasya-web:${{ github.sha }}
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # La etiqueta "source" vincula la imagen con este repositorio en GHCR; sin ella
+      # el GITHUB_TOKEN no tiene permiso para publicarla en la etapa 6.
+      - name: Construir imagen
+        run: |
+          docker build -t "$IMAGE" \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" .
+
+      # Cada job corre en una máquina distinta: la imagen se guarda como artifact
+      # para que la etapa de escaneo la pueda cargar.
+      - name: Guardar imagen
+        run: docker save "$IMAGE" | gzip > image.tar.gz
+
+      - name: Subir imagen como artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-image-${{ github.sha }}-${{ github.run_attempt }}
+          path: image.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 5. Seguridad de la imagen: OSV-Scanner (CVEs del sistema operativo y de las dependencias)
+  # ---------------------------------------------------------------------------
+  image-scan:
+    name: "5. Seguridad: imagen (OSV-Scanner)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: docker-build
+    env:
+      IMAGE: entradasya-web:${{ github.sha }}
+    steps:
+      - name: Descargar imagen
+        uses: actions/download-artifact@v7
+        with:
+          name: web-image-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Descargar código
+        uses: actions/checkout@v7
+        with:
+          path: src
+          persist-credentials: false
+
+      - name: Descomprimir imagen
+        run: gunzip image.tar.gz
+
+      # Escanea los paquetes del sistema operativo de la imagen y las dependencias del
+      # lockfile (pnpm no deja en node_modules el inventario que OSV lee de la imagen),
+      # contra la base OSV.dev, y guarda los reportes en JSON.
+      - name: OSV-Scanner
+        run: |
+          OSV="docker run --rm -v $PWD:/work -w /work ghcr.io/google/osv-scanner:v2.7.1"
+          $OSV scan image --archive image.tar --format json --output osv-image.json || true
+          $OSV scan source -r src --format json --output osv-deps.json || true
+          $OSV scan image --archive image.tar --format table || true
+          $OSV scan source -r src --format table || true
+
+      # Misma política que antes con Grype: el pipeline falla con vulnerabilidades
+      # HIGH o CRITICAL (CVSS >= 7.0) que ya tienen versión corregida. Las que el
+      # proveedor todavía no parcheó se muestran en el reporte pero no bloquean.
+      - name: Gate (HIGH/CRITICAL con fix disponible)
+        shell: python3 {0}
+        run: |
+          import json, sys
+          blocking = []
+          results = []
+          for name in ("osv-image.json", "osv-deps.json"):
+              try:
+                  results += json.load(open(name)).get("results", [])
+              except (OSError, ValueError):
+                  print(f"No se pudo leer {name}")
+                  sys.exit(1)
+          for result in results:
+              for pkg in result.get("packages", []):
+                  info = pkg.get("package", {})
+                  eco = info.get("ecosystem") or ""
+                  vulns = {v["id"]: v for v in pkg.get("vulnerabilities", [])}
+                  for group in pkg.get("groups", []):
+                      try:
+                          score = float(group.get("max_severity") or 0)
+                      except ValueError:
+                          score = 0
+                      if score < 7.0:
+                          continue
+                      fixed = any(
+                          "fixed" in event
+                          for vid in group.get("ids", []) if vid in vulns
+                          for aff in vulns[vid].get("affected", [])
+                          if (aff.get("package", {}).get("ecosystem") or "") == eco
+                          for rng in aff.get("ranges", [])
+                          for event in rng.get("events", [])
+                      )
+                      if fixed:
+                          blocking.append(f'{info.get("name")} {info.get("version")}  {",".join(group["ids"])}  CVSS {score}')
+          if blocking:
+              print("Vulnerabilidades HIGH/CRITICAL con fix disponible:")
+              print("\n".join(sorted(set(blocking))))
+              sys.exit(1)
+          print("Sin vulnerabilidades HIGH/CRITICAL con fix disponible.")
+
+      - name: Subir reporte OSV
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: osv-report-${{ github.sha }}-${{ github.run_attempt }}
+          path: osv-*.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # 6. Push de la imagen: solo llega acá si pasaron los escaneos de código,
+  #    Dockerfile e imagen. Se publica en GitHub Container Registry.
+  # ---------------------------------------------------------------------------
+  push-image:
+    name: "6. Push imagen (GHCR)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: image-scan
+    if: github.ref == 'refs/heads/develop'
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      IMAGE: entradasya-web:${{ github.sha }}
+    steps:
+      - name: Descargar imagen
+        uses: actions/download-artifact@v7
+        with:
+          name: web-image-${{ github.sha }}-${{ github.run_attempt }}
+
+      - name: Cargar imagen
+        run: gunzip -c image.tar.gz | docker load
+
+      - name: Login a GHCR
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag y push
+        id: push
+        run: |
+          REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker tag "$IMAGE" "$REPO:${{ github.sha }}"
+          docker tag "$IMAGE" "$REPO:develop"
+          docker push "$REPO:${{ github.sha }}"
+          docker push "$REPO:develop"
+          DIGEST=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$REPO:${{ github.sha }}" | grep "^$REPO@")
+          test -n "$DIGEST" || { echo "No se encontró el digest de $REPO"; exit 1; }
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Imagen publicada: $DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Instalar cosign
+        uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      # Firma con la llave privada (secret). Se firma el DIGEST (inmutable), no el tag:
+      # un tag se puede mover a otra imagen, el digest no.
+      - name: Firmar imagen (cosign con par de llaves)
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          test -n "$COSIGN_PRIVATE_KEY" || { echo "::error::Falta el secret COSIGN_PRIVATE_KEY"; exit 1; }
+          cosign sign --yes --key env://COSIGN_PRIVATE_KEY "$DIGEST"
+          echo "Imagen firmada: $DIGEST" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # 7. Verificación de la firma: antes de dar por buena la imagen se valida con la
+  #    llave pública. Si la imagen no está firmada o fue alterada, el pipeline falla.
+  # ---------------------------------------------------------------------------
+  verify-signature:
+    name: "7. Verificar firma (cosign)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: push-image
+    permissions:
+      contents: read
+    steps:
+      - name: Instalar cosign
+        uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Verificar firma antes de usar la imagen
+        env:
+          COSIGN_PUBLIC_KEY: ${{ secrets.COSIGN_PUBLIC_KEY }}
+          DIGEST: ${{ needs.push-image.outputs.digest }}
+        run: |
+          test -n "$COSIGN_PUBLIC_KEY" || { echo "::error::Falta el secret COSIGN_PUBLIC_KEY"; exit 1; }
+          cosign verify --key env://COSIGN_PUBLIC_KEY "$DIGEST" --output text
+          echo "Firma válida: $DIGEST" >> "$GITHUB_STEP_SUMMARY"

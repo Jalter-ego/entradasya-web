@@ -1,0 +1,3 @@
+# Secretos locales: se generan con scripts/generar-env.sh y nunca se suben.
+keys/
+.imagenes-verificadas.env
