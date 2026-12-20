@@ -126,11 +126,12 @@ Esperado: objetivo CPU 70%, mínimo 1, máximo 4; con carga suficiente y métric
 | Prueba | Resultado |
 |---|---|
 | E1–E3: renderizado de los tres manifiestos integrados con Kustomize | Correcto (`kubectl kustomize deploy/k8s`, exit 0) |
-| E4: pods saludables, autocuración de orders/payments, 3 réplicas de orders | Pendiente de clúster disponible |
+| E1-E3 y E5: validación de los manifiestos contra la API de Kubernetes | Correcto (`kubectl apply --dry-run=server`), Docker Desktop kubeadm v1.32.2, 1 nodo Ready |
+| E4: pods saludables, autocuración de orders/payments, 3 réplicas de orders | Pendiente de Secrets, base migrada y despliegue |
 | E4: compra y recepción real por Gmail | Pendiente de clúster integrado, credenciales SMTP y verificación de la bandeja |
-| E5: HPA con métricas | Renderizado aislado con Kustomize correcto; ejecución condicionada a Metrics Server |
+| E5: HPA con métricas | Renderizado y validación de servidor correctos; `kubectl top pods` indica Metrics API no disponible, por lo que no se aplica |
 
-En la validación local del 20-12, `kubectl` llegó a reconocer el contexto `docker-desktop`, pero no pudo conectarse a su API. Tampoco se pudo verificar el tag remoto de GHCR desde este entorno (fallo de resolución DNS). No se registran resultados de ejecución como aprobados hasta repetir las pruebas en un clúster accesible.
+El 20-12 se comprobó la conexión al contexto `docker-desktop` y se creó el namespace, el ConfigMap y los recursos de PostgreSQL/migraciones de P2 para las pruebas de integración. El PVC de PostgreSQL quedó Bound; el inicio espera los Secrets reales de P3. No se registran resultados de ejecución como aprobados hasta comprobarlos.
 
 G2 (Falco) no se incluye: es opcional y queda fuera de este avance.
 
