@@ -22,8 +22,8 @@ resources:
   - postgres.yaml
   - auth.yaml
   # Descomentar cada uno cuando su PR esté en develop:
-  # - events.yaml               # P4
-  # - tickets.yaml              # P4
+  - events.yaml                 # P4
+  - tickets.yaml                # P4
   # - orders.yaml               # P5
   # - payments.yaml             # P5
   # - notification.yaml         # P5

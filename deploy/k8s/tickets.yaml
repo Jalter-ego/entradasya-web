@@ -1,0 +1,168 @@
+# tickets: emisión, consulta, descarga de PDF y estado de entradas (P4 · D2, D3).
+#
+# - Service ClusterIP: sin IP pública; solo lo alcanzan web (Nginx), orders (emisión) y
+#   checkin (validación) dentro del clúster (ver network-policies.yaml).
+# - Persistencia: PVC `tickets-data` (1Gi, ReadWriteOnce, sin storageClassName fijo para
+#   funcionar en EKS con gp3 y en local con la clase por defecto).
+# - replicas: 1 + strategy Recreate: evita deadlock Multi-Attach en discos EBS RWO al
+#   actualizar o reiniciar el pod.
+# - Imagen distroless nonroot (uid 65532), firmada con cosign en su pipeline.
+# - /health consulta la base: readiness usa /health y liveness usa TCP para que una caída
+#   de Postgres saque al pod del Service sin reiniciarlo en bucle.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tickets-data
+  namespace: entradasya
+  labels:
+    app: tickets
+    app.kubernetes.io/part-of: entradasya
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tickets
+  namespace: entradasya
+  labels:
+    app: tickets
+    app.kubernetes.io/part-of: entradasya
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: tickets
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: tickets
+        app.kubernetes.io/part-of: entradasya
+    spec:
+      # tickets no habla con la API de Kubernetes: sin token de ServiceAccount montado.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # Permite que el usuario nonroot (65532) escriba en el volumen EBS y lea la llave JWT.
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tickets
+          image: ghcr.io/jalter-ego/entradasya-tickets:develop
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 3005
+          env:
+            - name: PORT
+              value: "3005"
+            - name: HOST
+              value: 0.0.0.0
+            - name: TICKETS_STORAGE_DIR
+              value: /app/data/tickets
+            - name: DISPLAY_TIME_ZONE
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: DISPLAY_TIME_ZONE }
+            - name: TICKETS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: TICKETS_DB_PASSWORD }
+            # Las contraseñas son hex (openssl rand -hex): no necesitan codificarse en la URL.
+            - name: DATABASE_URL
+              value: postgres://tickets_user:$(TICKETS_DB_PASSWORD)@postgres:5432/tickets_db
+            - name: DATABASE_SSL
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: DATABASE_SSL }
+            - name: JWT_ALG
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: JWT_ALG }
+            - name: JWT_ISSUER
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: JWT_ISSUER }
+            - name: JWT_AUDIENCE
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: JWT_AUDIENCE }
+            - name: JWT_PUBLIC_KEY_FILE
+              value: /run/secrets/jwt/auth-public.pem
+            - name: INTERNAL_TOKEN_ORDERS
+              valueFrom:
+                secretKeyRef: { name: internal-tokens, key: TOKEN_ORDERS_TICKETS }
+            - name: INTERNAL_TOKEN_CHECKIN
+              valueFrom:
+                secretKeyRef: { name: internal-tokens, key: TOKEN_CHECKIN_TICKETS }
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          livenessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: tickets-data
+              mountPath: /app/data/tickets
+            - name: jwt-public
+              mountPath: /run/secrets/jwt
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: tickets-data
+          persistentVolumeClaim:
+            claimName: tickets-data
+        # Solo la key auth-public.pem del Secret jwt-keys (la privada nunca sale de auth).
+        - name: jwt-public
+          secret:
+            secretName: jwt-keys
+            defaultMode: 0440
+            items:
+              - key: auth-public.pem
+                path: auth-public.pem
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tickets
+  namespace: entradasya
+  labels:
+    app: tickets
+    app.kubernetes.io/part-of: entradasya
+spec:
+  type: ClusterIP
+  selector:
+    app: tickets
+  ports:
+    - name: http
+      port: 3005
+      targetPort: http
