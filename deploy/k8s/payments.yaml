@@ -1,0 +1,94 @@
+# E2: procesamiento de pagos, accesible internamente desde orders.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments
+  namespace: entradasya
+  labels:
+    app: payments
+    app.kubernetes.io/part-of: entradasya
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: payments
+  template:
+    metadata:
+      labels:
+        app: payments
+        app.kubernetes.io/part-of: entradasya
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: payments
+          image: ghcr.io/jalter-ego/entradasya-payments:develop
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 3004
+          env:
+            - name: PORT
+              value: "3004"
+            - name: HOST
+              value: "0.0.0.0"
+            - name: PAYMENTS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: PAYMENTS_DB_PASSWORD }
+            - name: DATABASE_URL
+              value: "postgres://payments_user:$(PAYMENTS_DB_PASSWORD)@postgres:5432/payments_db"
+            - name: DATABASE_SSL
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: DATABASE_SSL }
+            - name: INTERNAL_TOKEN_ORDERS
+              valueFrom:
+                secretKeyRef: { name: internal-tokens, key: TOKEN_ORDERS_PAYMENTS }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 3
+            timeoutSeconds: 3
+            failureThreshold: 20
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: payments
+  namespace: entradasya
+  labels:
+    app: payments
+    app.kubernetes.io/part-of: entradasya
+spec:
+  type: ClusterIP
+  selector:
+    app: payments
+  ports:
+    - name: http
+      port: 3004
+      targetPort: http

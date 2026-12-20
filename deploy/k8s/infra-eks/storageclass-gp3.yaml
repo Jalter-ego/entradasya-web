@@ -1,0 +1,20 @@
+# StorageClass por defecto para EKS (P1 · A1).
+# Desde EKS 1.30 la clase gp2 ya no viene marcada como "default", así que los PVC sin
+# storageClassName (postgres, events-covers, tickets-data) quedarían en Pending.
+# Esta clase gp3 (más barata y rápida que gp2) pasa a ser la de por defecto.
+#
+# Solo para EKS. En clústeres locales (Docker Desktop, kind, minikube) no se aplica:
+# ya traen su propia StorageClass por defecto.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: gp3
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+  fsType: ext4
+reclaimPolicy: Delete                    # al borrar el PVC se borra el disco (sin huérfanos)
+volumeBindingMode: WaitForFirstConsumer  # crea el disco en la misma zona que el pod
+allowVolumeExpansion: true

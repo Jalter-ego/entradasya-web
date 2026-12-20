@@ -10,7 +10,13 @@ export interface SectorDraft {
   capacity: string;
 }
 
-export const emptyDraft = (): SectorDraft => ({ key: crypto.randomUUID(), name: '', price: '', capacity: '' });
+function newDraftKey(): string {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export const emptyDraft = (): SectorDraft => ({ key: newDraftKey(), name: '', price: '', capacity: '' });
 
 /** Valida una fila y devuelve el sector listo para la API, o el mensaje de error. */
 export function parseDraft(d: SectorDraft): { value?: SectorInput; error?: string } {

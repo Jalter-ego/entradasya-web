@@ -1,0 +1,137 @@
+# E1: orquestación de compras. Usa el tag :dev, no :develop.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+  namespace: entradasya
+  labels:
+    app: orders
+    app.kubernetes.io/part-of: entradasya
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orders
+  template:
+    metadata:
+      labels:
+        app: orders
+        app.kubernetes.io/part-of: entradasya
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: orders
+          image: ghcr.io/jalter-ego/entradasya-orders:dev
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 3003
+          env:
+            - name: PORT
+              value: "3003"
+            - name: HOST
+              value: "0.0.0.0"
+            - name: ORDERS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: db-passwords, key: ORDERS_DB_PASSWORD }
+            - name: DATABASE_URL
+              value: "postgres://orders_user:$(ORDERS_DB_PASSWORD)@postgres:5432/orders_db"
+            - name: DATABASE_SSL
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: DATABASE_SSL }
+            - name: JWT_ALG
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: JWT_ALG }
+            - name: JWT_ISSUER
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: JWT_ISSUER }
+            - name: JWT_AUDIENCE
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: JWT_AUDIENCE }
+            - name: JWT_PUBLIC_KEY_FILE
+              value: "/run/secrets/jwt_public_key"
+            - name: EVENTS_URL
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: EVENTS_URL }
+            - name: EVENTS_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef: { name: internal-tokens, key: TOKEN_ORDERS_EVENTS }
+            - name: PAYMENTS_URL
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: PAYMENTS_URL }
+            - name: PAYMENTS_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef: { name: internal-tokens, key: TOKEN_ORDERS_PAYMENTS }
+            - name: TICKETS_URL
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: TICKETS_URL }
+            - name: TICKETS_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef: { name: internal-tokens, key: TOKEN_ORDERS_TICKETS }
+            - name: NOTIFICATIONS_URL
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: NOTIFICATIONS_URL }
+            - name: NOTIFICATIONS_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef: { name: internal-tokens, key: TOKEN_ORDERS_NOTIFICATIONS }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 3
+            timeoutSeconds: 3
+            failureThreshold: 20
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: jwt-public
+              mountPath: /run/secrets/jwt_public_key
+              subPath: auth-public.pem
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        # Proyectar únicamente la llave pública; la privada queda en auth.
+        - name: jwt-public
+          secret:
+            secretName: jwt-keys
+            items:
+              - key: auth-public.pem
+                path: auth-public.pem
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orders
+  namespace: entradasya
+  labels:
+    app: orders
+    app.kubernetes.io/part-of: entradasya
+spec:
+  type: ClusterIP
+  selector:
+    app: orders
+  ports:
+    - name: http
+      port: 3003
+      targetPort: http

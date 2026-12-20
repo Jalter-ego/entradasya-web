@@ -1,0 +1,113 @@
+# E3: correo Gmail SMTP con TLS directo. Sin Mailpit ni SMTP inseguro.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notification
+  namespace: entradasya
+  labels:
+    app: notification
+    app.kubernetes.io/part-of: entradasya
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: notification
+  template:
+    metadata:
+      labels:
+        app: notification
+        app.kubernetes.io/part-of: entradasya
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: notification
+          image: ghcr.io/jalter-ego/entradasya-notification:develop
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 3006
+          env:
+            - name: PORT
+              value: "3006"
+            - name: HOST
+              value: "0.0.0.0"
+            - name: INTERNAL_TOKEN_ORDERS
+              valueFrom:
+                secretKeyRef: { name: internal-tokens, key: TOKEN_ORDERS_NOTIFICATIONS }
+            - name: PUBLIC_WEB_URL
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: PUBLIC_WEB_URL }
+            - name: MAIL_TIMEZONE
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: MAIL_TIMEZONE }
+            - name: SMTP_HOST
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: SMTP_HOST }
+            - name: SMTP_PORT
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: SMTP_PORT }
+            - name: SMTP_SECURE
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: SMTP_SECURE }
+            - name: SMTP_TIMEOUT_MS
+              valueFrom:
+                configMapKeyRef: { name: entradasya-config, key: SMTP_TIMEOUT_MS }
+            - name: SMTP_USER
+              valueFrom:
+                secretKeyRef: { name: smtp-credentials, key: SMTP_USER }
+            - name: SMTP_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: smtp-credentials, key: SMTP_PASSWORD }
+            - name: MAIL_FROM
+              valueFrom:
+                secretKeyRef: { name: smtp-credentials, key: MAIL_FROM }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 256Mi }
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 6
+            failureThreshold: 20
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 15
+            timeoutSeconds: 6
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 30
+            timeoutSeconds: 6
+            failureThreshold: 3
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: notification
+  namespace: entradasya
+  labels:
+    app: notification
+    app.kubernetes.io/part-of: entradasya
+spec:
+  type: ClusterIP
+  selector:
+    app: notification
+  ports:
+    - name: http
+      port: 3006
+      targetPort: http
