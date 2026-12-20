@@ -134,7 +134,7 @@ Esperado: objetivo CPU 70%, mínimo 1, máximo 4; con carga suficiente y métric
 | E4: autocuración de orders | Correcto: se borró `orders-d989c9bbd-9t9nl`; se creó `orders-d989c9bbd-4f8j8`, Ready 1/1 |
 | E4: escalado manual de orders | Correcto: 3/3 réplicas disponibles, 3 pods Ready y 3 endpoints del Service; se restauró 1 réplica |
 | E3: Gmail SMTP | Correcto: TLS a smtp.gmail.com:465, autenticación SMTP verificada, `notification` Ready 1/1. Se corrigió una App Password incompleta (EAUTH 535) recreando el Secret y reiniciando el Deployment |
-| E4: compra y envío real por Gmail | Correcto: compra pagada, reintento idempotente y `purchase_email_sent` (HTTP 200, 2591 ms). Pendiente solo de confirmar la recepción en la bandeja de Gmail |
+| E4: compra y envío real por Gmail | Correcto: compra pagada, reintento idempotente, `purchase_email_sent` (HTTP 200, 2591 ms) y recepción confirmada en la bandeja de Gmail |
 | E4: flujo E2E de integración con P6 | Correcto: 14/14 pasos, incluido PDF (18822 bytes), check-in y control de acceso |
 | E5: HPA con métricas | Renderizado y validación de servidor correctos; `kubectl top pods` indica Metrics API no disponible, por lo que no se aplica |
 
