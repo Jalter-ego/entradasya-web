@@ -127,11 +127,17 @@ Esperado: objetivo CPU 70%, mínimo 1, máximo 4; con carga suficiente y métric
 |---|---|
 | E1–E3: renderizado de los tres manifiestos integrados con Kustomize | Correcto (`kubectl kustomize deploy/k8s`, exit 0) |
 | E1-E3 y E5: validación de los manifiestos contra la API de Kubernetes | Correcto (`kubectl apply --dry-run=server`), Docker Desktop kubeadm v1.32.2, 1 nodo Ready |
-| E4: pods saludables, autocuración de orders/payments, 3 réplicas de orders | Pendiente de Secrets, base migrada y despliegue |
-| E4: compra y recepción real por Gmail | Pendiente de clúster integrado, credenciales SMTP y verificación de la bandeja |
+| E1–E2: arranque de orders y payments | Correcto: ambos Ready 1/1, sin reinicios; migraciones completadas |
+| E1–E3: Services internos | Correcto: orders (3003), payments (3004), notification (3006) son ClusterIP sin EXTERNAL-IP |
+| E1: JWT y usuario del contenedor | Correcto: uid 65532, llave pública presente y llave privada ausente |
+| E4: autocuración de payments | Correcto: se borró `payments-75f4b9547-vltjq`; se creó `payments-75f4b9547-5h5hp`, Ready 1/1 |
+| E4: autocuración de orders | Correcto: se borró `orders-d989c9bbd-9t9nl`; se creó `orders-d989c9bbd-4f8j8`, Ready 1/1 |
+| E4: escalado manual de orders | Correcto: 3/3 réplicas disponibles, 3 pods Ready y 3 endpoints del Service; se restauró 1 réplica |
+| E3: Gmail SMTP | Conexión TLS a smtp.gmail.com:465 correcta; autenticación SMTP rechazada (EAUTH 535). Pendiente de corregir la App Password y reiniciar notification |
+| E4: compra y recepción real por Gmail | Pendiente de datos demo, autenticación SMTP y verificación de la bandeja |
 | E5: HPA con métricas | Renderizado y validación de servidor correctos; `kubectl top pods` indica Metrics API no disponible, por lo que no se aplica |
 
-El 20-12 se comprobó la conexión al contexto `docker-desktop` y se creó el namespace, el ConfigMap y los recursos de PostgreSQL/migraciones de P2 para las pruebas de integración. El PVC de PostgreSQL quedó Bound; el inicio espera los Secrets reales de P3. No se registran resultados de ejecución como aprobados hasta comprobarlos.
+El 20-12 se comprobó la conexión al contexto `docker-desktop` (kubeadm v1.32.2). PostgreSQL quedó Ready con PVC Bound y el Job de migraciones completó las seis bases. Se desplegaron las imágenes publicadas, incluido el tag `:dev` de orders. Web quedó 2/2 con LoadBalancer en `http://localhost` y se actualizó `PUBLIC_WEB_URL` en el ConfigMap. La comprobación de firmas corresponde a P1 y no se ejecutó en esta prueba local. No se registran como aprobadas las pruebas pendientes.
 
 G2 (Falco) no se incluye: es opcional y queda fuera de este avance.
 
