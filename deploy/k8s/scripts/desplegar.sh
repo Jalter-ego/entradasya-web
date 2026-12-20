@@ -129,7 +129,16 @@ if aplicar web.yaml; then fijar_digest web; esperar_deploy web; HAY_WEB=true; fi
 # --- 7. Extras --------------------------------------------------------------------------
 paso "7/8 NetworkPolicies y HPA"
 [ -f "$K8S/network-policies.yaml" ] && kubectl apply -f "$K8S/network-policies.yaml" || echo "· sin network-policies.yaml"
-[ -f "$K8S/hpa-orders.yaml" ] && kubectl apply -f "$K8S/hpa-orders.yaml" || echo "· sin hpa-orders.yaml"
+# P5: el HPA es opcional y necesita métricas de CPU disponibles.
+if [ -f "$K8S/hpa-orders.yaml" ]; then
+  if k top pods >/dev/null 2>&1; then
+    kubectl apply -f "$K8S/hpa-orders.yaml"
+  else
+    echo "· HPA de orders omitido: Metrics Server aún no entrega métricas"
+  fi
+else
+  echo "· sin hpa-orders.yaml"
+fi
 
 # --- 8. URL pública ---------------------------------------------------------------------
 paso "8/8 URL pública"

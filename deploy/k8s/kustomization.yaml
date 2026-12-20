@@ -24,9 +24,9 @@ resources:
   # Descomentar cada uno cuando su PR esté en develop:
   - events.yaml                 # P4
   - tickets.yaml                # P4
-  # - orders.yaml               # P5
-  # - payments.yaml             # P5
-  # - notification.yaml         # P5
+  - orders.yaml                 # P5
+  - payments.yaml               # P5
+  - notification.yaml           # P5
   - checkin.yaml                # P6
   - nginx-k8s-configmap.yaml    # P6
   - web.yaml                    # P6
