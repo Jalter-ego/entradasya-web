@@ -133,11 +133,14 @@ Esperado: objetivo CPU 70%, mínimo 1, máximo 4; con carga suficiente y métric
 | E4: autocuración de payments | Correcto: se borró `payments-75f4b9547-vltjq`; se creó `payments-75f4b9547-5h5hp`, Ready 1/1 |
 | E4: autocuración de orders | Correcto: se borró `orders-d989c9bbd-9t9nl`; se creó `orders-d989c9bbd-4f8j8`, Ready 1/1 |
 | E4: escalado manual de orders | Correcto: 3/3 réplicas disponibles, 3 pods Ready y 3 endpoints del Service; se restauró 1 réplica |
-| E3: Gmail SMTP | Conexión TLS a smtp.gmail.com:465 correcta; autenticación SMTP rechazada (EAUTH 535). Pendiente de corregir la App Password y reiniciar notification |
-| E4: compra y recepción real por Gmail | Pendiente de datos demo, autenticación SMTP y verificación de la bandeja |
+| E3: Gmail SMTP | Correcto: TLS a smtp.gmail.com:465, autenticación SMTP verificada, `notification` Ready 1/1. Se corrigió una App Password incompleta (EAUTH 535) recreando el Secret y reiniciando el Deployment |
+| E4: compra y envío real por Gmail | Correcto: compra pagada, reintento idempotente y `purchase_email_sent` (HTTP 200, 2591 ms). Pendiente solo de confirmar la recepción en la bandeja de Gmail |
+| E4: flujo E2E de integración con P6 | Correcto: 14/14 pasos, incluido PDF (18822 bytes), check-in y control de acceso |
 | E5: HPA con métricas | Renderizado y validación de servidor correctos; `kubectl top pods` indica Metrics API no disponible, por lo que no se aplica |
 
 El 20-12 se comprobó la conexión al contexto `docker-desktop` (kubeadm v1.32.2). PostgreSQL quedó Ready con PVC Bound y el Job de migraciones completó las seis bases. Se desplegaron las imágenes publicadas, incluido el tag `:dev` de orders. Web quedó 2/2 con LoadBalancer en `http://localhost` y se actualizó `PUBLIC_WEB_URL` en el ConfigMap. La comprobación de firmas corresponde a P1 y no se ejecutó en esta prueba local. No se registran como aprobadas las pruebas pendientes.
+
+**Evidencia de compra local:** orden `266cb6a6-c86d-4dd7-9573-b5870bc7d49f`. El script E2E informó `E2E OK · 14 pasos`. Para esa misma orden, notification registró `purchase_email_sent` y `POST /internal/notifications/purchase` con estado 200; orders registró `notification_sent`. No se incluyen direcciones de correo ni credenciales en esta evidencia.
 
 G2 (Falco) no se incluye: es opcional y queda fuera de este avance.
 
