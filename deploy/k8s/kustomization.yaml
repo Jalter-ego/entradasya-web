@@ -27,8 +27,8 @@ resources:
   # - orders.yaml               # P5
   # - payments.yaml             # P5
   # - notification.yaml         # P5
-  # - checkin.yaml              # P6
-  # - nginx-k8s-configmap.yaml  # P6
-  # - web.yaml                  # P6
+  - checkin.yaml                # P6
+  - nginx-k8s-configmap.yaml    # P6
+  - web.yaml                    # P6
   - network-policies.yaml
   # - hpa-orders.yaml           # P5 (opcional)

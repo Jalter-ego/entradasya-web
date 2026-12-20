@@ -22,8 +22,12 @@ metadata:
 iam:
   withOIDC: true
 
-# Driver de discos EBS: sin él, los PVC (postgres, events, tickets) quedan en Pending.
 addons:
+  # Red de pods. enableNetworkPolicy: sin esto, las NetworkPolicies (network-policies.yaml)
+  # se aplican pero NO bloquean nada en EKS.
+  - name: vpc-cni
+    configurationValues: '{"enableNetworkPolicy": "true"}'
+  # Driver de discos EBS: sin él, los PVC (postgres, events, tickets) quedan en Pending.
   - name: aws-ebs-csi-driver
     wellKnownPolicies:
       ebsCSIController: true   # crea el rol IAM con AmazonEBSCSIDriverPolicy
